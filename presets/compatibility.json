@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "profile_id": "35cd324be34b7e4dcced5f708a6f46326035f2f6d192822593c11a2c9e9cf2ba",
+  "module_apk_sha256": {
+    "QAuxiliary": "81414b607364f95582dedee64a9097e938fb090afd9af753a766f10dea0c95aa",
+    "QFun": "252dbcc75e5ea59abbb7a99258d0f4d2e6f56b945f6f121eabd126b2ff04a63c",
+    "QWish": "2e4ac70dc914461c403274cc55f03e957ffcfb0026e2aaf20481321b3a834eb6",
+    "XAutoDaily": "ba91ec13f71beba82fd518aa60339a11eb5265445ea611edb9d9676799b5f7d0",
+    "TSBattery": "e4b027e5b6ece6f79ed533612fffff11df5707ecd90e11877b6362d71f914c93",
+    "ImPad": "aead9c01eb79f69f38fddb2c9b1dc957a4ae07019beb352664a8fc31b2472ed2"
+  },
+  "lspatch_sha256": "d238fdc414d121b7fa454d8b4ccf420df3a8c97d563761861ff92bd9c5da2165",
+  "module_payload_sha256": {
+    "QAuxiliary": "48a1925b66066136d1d1526d2362e4d36dcf8f31003577ce1b6f069099b56925",
+    "QFun": "5dc93b8f268fc6b8f6bbc2f37dd1a6bf0d82045b09bab653b8b6b9336736affe",
+    "QWish": "ddec9d546a76dffc0056f71c3dcfc3def2fa8ed4278ce7a0206205db25327fd7",
+    "XAutoDaily": "f05c6397511df61d061735ef99795fa83fe4a150bdcfb59fcb7b5ffa8c91db8d",
+    "TSBattery": "0e7bf8acfb64841e03f7c42ea21f06495a7a78887bb6505e4160e0c45cee5227",
+    "ImPad": "9e9e675c13f3493bcbd42e046c26c00d193958d5b45d8596264753b8cec18640"
+  },
+  "loader_sha256": "16f544f449bb75e3147886314a5c3f66b0ef7da53e1e07715efbcbd77bbb70ac"
+}

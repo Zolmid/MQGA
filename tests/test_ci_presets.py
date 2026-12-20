@@ -127,7 +127,7 @@ class ProfileTests(unittest.TestCase):
         module = self.inputs.manifest["modules"][0]
         path = Path(module["path"])
         path.write_bytes(tiny_apk(b"new-upstream-CI-APK"))
-        with self.assertRaisesRegex(presets.PresetError, "differs from the reviewed"):
+        with self.assertRaisesRegex(presets.PresetError, "differs from the checked manifest"):
             self.inputs.validate()
         module["sha256"] = digest(path.read_bytes())
         with self.assertRaisesRegex(presets.PresetError, "differs from the reviewed"):
@@ -157,6 +157,35 @@ class ProfileTests(unittest.TestCase):
         self.inputs.sources["qq"][0]["version"] = "unreviewed-QQ"
         with self.assertRaisesRegex(presets.PresetError, "not been reviewed"):
             self.inputs.validate()
+
+    def test_compatibility_reports_all_changed_modules_and_host(self):
+        for module in self.inputs.manifest["modules"][:2]:
+            path = Path(module["path"])
+            path.write_bytes(tiny_apk(b"updated"))
+            module["sha256"] = digest(path.read_bytes())
+        self.inputs.sources["qq"][0]["version"] = "9.3.95"
+        with self.assertRaises(presets.PresetIncompatible) as error:
+            self.inputs.validate()
+        self.assertEqual(len(error.exception.issues), 3)
+
+    def test_repacked_identical_payload_allowed_but_changed_code_blocked(self):
+        module = self.inputs.manifest["modules"][0]
+        path = Path(module["path"])
+        baseline = presets.apk_payload_sha256(path)
+        with zipfile.ZipFile(path) as archive:
+            entries = [(n, archive.read(n)) for n in archive.namelist()]
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+            for name, data in reversed(entries):
+                archive.writestr(name, data)
+            archive.writestr("META-INF/RELEASE.SF", b"signature")
+        module["sha256"] = digest(path.read_bytes())
+        contracts = {"module_payload_sha256": {module["name"]: baseline}}
+        presets.validate_profile(self.inputs.profile, self.inputs.manifest, self.inputs.sources, self.inputs.jar, contracts)
+        with zipfile.ZipFile(path, "a") as archive:
+            archive.writestr("META-INF/xposed/java_init.list", b"changed entrypoint")
+        module["sha256"] = digest(path.read_bytes())
+        with self.assertRaises(presets.PresetIncompatible):
+            presets.validate_profile(self.inputs.profile, self.inputs.manifest, self.inputs.sources, self.inputs.jar, contracts)
 
     def test_unsafe_scope_conflict_and_duplicate_writes_are_rejected(self):
         original = copy.deepcopy(self.inputs.profile)
@@ -324,7 +353,8 @@ class PairedEditionTests(unittest.TestCase):
         self.loader_info = {"profile_id": self.profile["profile_id"],
                             **{edition + "_loader_sha256": digest(value) for edition, value in self.loaders.items()}}
         self.documents = {
-            "variants-build.json": {"profile_id": self.profile["profile_id"], "pairs": [self.pair]},
+            "variants-build.json": {"profile_id": self.profile["profile_id"], "preset_status": "ready", "pairs": [self.pair]},
+            "preset-compatibility.json": {"profile_id": self.profile["profile_id"], "status": "ready", "issues": []},
             "preset-loader.json": self.loader_info,
             "preset-effective.json": self.profile,
             "modules.json": self.inputs.manifest,
@@ -376,6 +406,58 @@ class PairedEditionTests(unittest.TestCase):
         sums = (self.root / "SHA256SUMS").read_text()
         for name in self.names.values():
             self.assertIn(name, sums)
+
+    def block_preset(self):
+        (self.dist / self.names["preset"]).unlink()
+        self.pair["variants"] = {"blank": self.names["blank"]}
+        self.documents["variants-build.json"].update({"profile_id": None, "preset_status": "blocked"})
+        self.documents["preset-compatibility.json"].update({"status": "blocked", "issues": [{"reason": "Upstream changed"}]})
+        for name in ("preset-effective.json", "preset-loader.json"):
+            self.documents.pop(name)
+            (self.root / name).unlink()
+        self.save_documents()
+
+    def test_blocked_preset_publishes_only_verified_blank_and_report(self):
+        self.block_preset()
+        self.verify()
+        result = json.loads((self.root / "variants.json").read_text())
+        self.assertEqual(result["preset_status"], "blocked")
+        self.assertEqual([v["edition"] for v in result["variants"]], ["blank"])
+        self.assertFalse(result["checks"]["paired_outputs_complete"])
+        self.assertFalse(result["checks"]["preset_initializer_and_payload_present"])
+        self.assertFalse((self.root / "release/preset-effective.json").exists())
+        self.assertTrue((self.root / "release/preset-compatibility.json").exists())
+
+    def test_blocked_preset_does_not_allow_corrupt_blank(self):
+        self.block_preset()
+        self.write_edition("blank", changed_module=True)
+        self.assert_rejected()
+
+    def test_blocked_preset_cannot_use_modified_blank_loader(self):
+        self.block_preset()
+        self.write_edition("blank", loader=b"unexpected")
+        self.assert_rejected()
+
+    def test_blocked_preset_requires_explicit_diagnostics(self):
+        self.block_preset()
+        self.documents["preset-compatibility.json"]["issues"] = []
+        self.save_documents()
+        self.assert_rejected()
+
+    def test_recover_after_preset_failure_keeps_verified_blank_only(self):
+        (self.root / "presets").mkdir()
+        (self.root / "presets/default.json").write_text(json.dumps(self.profile))
+        fake_modules = ModuleType("ci_modules")
+        fake_modules.apk_package = lambda path: self.package_name
+        with working_directory(self.root), \
+                mock.patch.dict(sys.modules, {"ci_modules": fake_modules}), \
+                mock.patch.object(presets, "find_apksigner", return_value=Path("unused-apksigner")), \
+                mock.patch.object(presets, "signing_digest", side_effect=lambda path, _: self.certificates[path.name]):
+            presets.recover_blank(SimpleNamespace(dist="dist"))
+        result = json.loads((self.root / "variants.json").read_text())
+        self.assertEqual(result["preset_status"], "build_failed")
+        self.assertEqual([v["edition"] for v in result["variants"]], ["blank"])
+        self.assertEqual(list(self.dist.glob("*.apk")), [self.dist / self.names["blank"]])
 
     def test_missing_variant_is_not_a_complete_release(self):
         (self.dist / self.names["preset"]).unlink()

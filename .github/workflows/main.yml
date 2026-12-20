@@ -23,7 +23,7 @@ on:
         type: boolean
         default: false
       publish:
-        description: "校验成功后发布两版 APK；关闭时只保存 Actions 产物"
+        description: "校验成功后发布可用 APK；关闭时只保存 Actions 产物"
         type: boolean
         default: true
   workflow_call:
@@ -54,7 +54,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build and verify preset and blank QQ
+    name: Build and verify QQ variants
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -118,42 +118,48 @@ jobs:
         id: modules
         run: python3 .github/scripts/ci_modules.py finalize
 
-      - name: Prepare the approved preset loader against exact input hashes
+      - name: Build blank APKs independently of the preset
         if: steps.resolve.outputs.patch_needed == 'true'
+        run: python3 .github/scripts/ci_presets.py patch-blank
+
+      - name: Check every reviewed preset adapter and prepare compatible loader
+        id: prepare_preset
+        if: steps.resolve.outputs.patch_needed == 'true'
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.CI_ARTIFACT_TOKEN || github.token }}
         run: python3 .github/scripts/ci_presets.py prepare
 
-      - name: Build preset and blank APKs from the same locked inputs
-        if: steps.resolve.outputs.patch_needed == 'true'
-        run: python3 .github/scripts/ci_presets.py patch
+      - name: Add preset APKs only when compatible
+        id: patch_preset
+        if: steps.resolve.outputs.patch_needed == 'true' && steps.prepare_preset.outcome == 'success'
+        continue-on-error: true
+        run: python3 .github/scripts/ci_presets.py patch-preset
 
-      - name: Check every selected module is embedded byte-for-byte
-        if: steps.resolve.outputs.patch_needed == 'true'
-        run: python3 .github/scripts/ci_modules.py verify-patched --dist dist
+      - name: Verify planned APK identities, signatures and loaders
+        id: verify_variants
+        if: steps.resolve.outputs.patch_needed == 'true' && steps.patch_preset.outcome == 'success'
+        continue-on-error: true
+        run: |
+          python3 .github/scripts/ci_modules.py verify-patched --dist dist
+          python3 .github/scripts/ci_presets.py verify
 
-      - name: Verify paired APK identities, signatures and loader differences
-        if: steps.resolve.outputs.patch_needed == 'true'
-        run: python3 .github/scripts/ci_presets.py verify
+      - name: Recover and verify blank APKs if the preset attempt fails
+        if: steps.resolve.outputs.patch_needed == 'true' && steps.verify_variants.outcome != 'success'
+        run: |
+          python3 .github/scripts/ci_presets.py recover-blank
+          python3 .github/scripts/ci_modules.py verify-patched --dist dist
 
-      - name: Upload both verified variants and their provenance
+      - name: Upload verified variants and their provenance
         if: steps.resolve.outputs.patch_needed == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: QQ-${{ steps.resolve.outputs.qq_version }}-${{ github.run_id }}
-          path: |
-            dist/*.apk
-            versions.json
-            modules.json
-            sources.json
-            variants.json
-            preset-effective.json
-            preset-loader.json
-            SHA256SUMS
+          path: release/*
           if-no-files-found: error
           retention-days: 14
 
-      - name: Publish both verified QQ variants and provenance
+      - name: Publish verified QQ variants and provenance
         # push/schedule have no inputs.publish; only an explicit Boolean false
         # suppresses publishing, including a reusable workflow invoked by push.
         if: steps.resolve.outputs.patch_needed == 'true' && toJSON(inputs.publish) != 'false'
@@ -165,14 +171,4 @@ jobs:
           name: "QQ ${{ steps.resolve.outputs.qq_version }} / Build #${{ github.run_number }}"
           body_path: release-notes.md
           fail_on_unmatched_files: true
-          files: |
-            dist/*.apk
-            versions.json
-            modules.json
-            sources.json
-            variants.json
-            preset-effective.json
-            preset-loader.json
-            SHA256SUMS
-
-
+          files: release/*

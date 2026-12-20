@@ -61,6 +61,21 @@ class BuildError(RuntimeError):
     pass
 
 
+class CIUnavailable(BuildError):
+    """No usable upstream CI artifact, as distinct from an integrity failure."""
+
+
+class GitHubAPIError(BuildError):
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
+
+
+def http_status(detail):
+    match = re.search(r"\bHTTP (\d{3})\b", detail)
+    return int(match.group(1)) if match else None
+
+
 def redact(text):
     for key in ("GH_TOKEN", "GITHUB_TOKEN", "CI_ARTIFACT_TOKEN"):
         value = os.environ.get(key)
@@ -71,11 +86,12 @@ def redact(text):
 
 def gh_error(stderr, label):
     detail = redact(stderr.strip())
-    raise BuildError(
+    raise GitHubAPIError(
         f"{label} failed: {detail}\n"
         "For upstream Actions read/download permission failures, set "
         "CI_ARTIFACT_TOKEN to a token authorized to read the upstream artifacts. "
-        "No release fallback is used for CI modules."
+        "CI artifact absence or expiry can use the matching official release.",
+        http_status(detail),
     )
 
 
@@ -210,9 +226,9 @@ def resolve_ci(name, spec, api=github_api):
             }
         if len(runs) < 100:
             break
-    raise BuildError(
+    raise CIUnavailable(
         f"{name}: no unexpired {spec['artifact']} artifact in successful default-branch "
-        f"push/manual runs of {repo}/{workflow}; no release fallback."
+        f"push/manual runs of {repo}/{workflow}"
     )
 
 
@@ -231,6 +247,33 @@ def resolve_release(repo, pattern, api=github_api):
         "url": asset["browser_download_url"], "digest": asset.get("digest"),
         "asset_size": asset["size"], "asset_updated_at": asset.get("updated_at"),
     }
+
+
+def resolve_fallback(name, spec, reason, api=github_api, attempted=None):
+    source = resolve_release(spec["repo"], spec["apk_pattern"], api)
+    source["package"] = spec["package"]
+    source["fallback"] = {"reason": str(reason)}
+    if attempted is not None:
+        source["fallback"]["attempted_ci"] = attempted
+    print(f"{name}: CI unavailable; using official release {source['tag']}: {reason}")
+    return source
+
+
+def resolve_module(name, spec, api=github_api):
+    if "workflow" in spec:
+        try:
+            return resolve_ci(name, spec, api)
+        except CIUnavailable as exc:
+            return resolve_fallback(name, spec, exc, api)
+        except GitHubAPIError as exc:
+            # Missing workflow/artifact or access denied: use the official
+            # source, but never turn a malformed or ambiguous artifact into fallback.
+            if exc.status not in {403, 404, 410}:
+                raise
+            return resolve_fallback(name, spec, f"CI API HTTP {exc.status}", api)
+    source = resolve_release(spec["repo"], spec["asset_pattern"], api)
+    source["package"] = spec["package"]
+    return source
 
 
 def checked_url(url):
@@ -298,6 +341,7 @@ def builder_file_hashes(root="."):
     files = {root / relative for relative in required}
     files.update((root / ".github/workflows").glob("*.y*ml"))
     files.update((root / "preset-runtime").rglob("*.java"))
+    files.update((root / "presets").glob("*.json"))
     return {path.relative_to(root).as_posix(): sha256(path)
             for path in sorted(files) if path.is_file()}
 
@@ -332,13 +376,7 @@ def resolve(args):
     for name, spec in MODULES.items():
         if not selected[name]:
             continue
-        if "workflow" in spec:
-            source = resolve_ci(name, spec)
-        elif "asset_pattern" in spec:
-            source = resolve_release(spec["repo"], spec["asset_pattern"])
-            source["package"] = spec["package"]
-        else:
-            raise BuildError(f"{name}: no supported upstream CI or official release source")
+        source = resolve_module(name, spec)
         resolved[name] = source
         print(f"{name}: {source['kind']} {source.get('sha', source.get('tag'))}")
     lspatch_repo = os.environ.get("LSPATCH_REPO", "JingMatrix/LSPatch").strip()
@@ -353,7 +391,9 @@ def resolve(args):
     versions = version_identity(sources, builder_file_hashes())
     # Read once even in force mode, so authorization/network errors are not hidden.
     previous = previous_versions()
-    patch_needed = enabled("FORCE_ENABLE") or enabled("INPUT_FORCE") or previous != versions
+    previous_status = previous.pop("preset_status", None)
+    patch_needed = (enabled("FORCE_ENABLE") or enabled("INPUT_FORCE")
+                    or previous != versions or previous_status != "ready")
     write_json(args.sources, sources)
     write_json(args.versions, versions)
     latest = next((item for item in sources["qq"] if item["kind"] == "latest"), sources["qq"][0])
@@ -436,6 +476,39 @@ def extract_apk(archive_path, pattern, destination, source=None):
         raise BuildError(f"Cannot read module artifact {Path(archive_path).name}") from exc
 
 
+def fetch_ci_artifact(name, source, destination):
+    with tempfile.TemporaryDirectory(prefix="mqga-artifact-") as directory:
+        archive_path = Path(directory) / "artifact.zip"
+        endpoint = f"repos/{source['repo']}/actions/artifacts/{source['artifact_id']}/zip"
+        with archive_path.open("wb") as target:
+            result = subprocess.run(["gh", "api", endpoint], stdout=target,
+                                    stderr=subprocess.PIPE, check=False)
+        if result.returncode:
+            gh_error(result.stderr.decode(errors="replace"), f"Downloading {name} CI artifact")
+        if not archive_path.stat().st_size:
+            raise BuildError(f"{name}: empty CI artifact download")
+        verify_digest(archive_path, source.get("digest"), f"{name} artifact")
+        extract_apk(archive_path, source["apk_pattern"], destination, source)
+
+
+def fetch_module(name, source, destination):
+    if source["kind"] == "upstream-ci":
+        try:
+            fetch_ci_artifact(name, source, destination)
+            return source
+        except GitHubAPIError as exc:
+            if exc.status not in {403, 404, 410}:
+                raise
+            # Artifact expired or became inaccessible after resolution.
+            source = resolve_fallback(name, MODULES[name],
+                                      f"CI download HTTP {exc.status}", attempted=source)
+    if source["kind"] == "official-release":
+        download(source["url"], destination, name, source.get("digest"), source["asset_size"])
+        validate_apk(destination, name)
+        return source
+    raise BuildError(f"Unsupported source kind for {name}: {source['kind']}")
+
+
 def fetch(args):
     sources = read_json(args.sources)
     Path("modules").mkdir(exist_ok=True)
@@ -445,25 +518,11 @@ def fetch(args):
             raise BuildError(f"Unknown module in sources.json: {name}")
         destination = Path("modules") / f"{name}.apk"
         destination.unlink(missing_ok=True)
-        if source["kind"] == "upstream-ci":
-            with tempfile.TemporaryDirectory(prefix="mqga-artifact-") as directory:
-                archive_path = Path(directory) / "artifact.zip"
-                endpoint = f"repos/{source['repo']}/actions/artifacts/{source['artifact_id']}/zip"
-                with archive_path.open("wb") as target:
-                    result = subprocess.run(["gh", "api", endpoint], stdout=target,
-                                            stderr=subprocess.PIPE, check=False)
-                if result.returncode:
-                    gh_error(result.stderr.decode(errors="replace"), f"Downloading {name} CI artifact")
-                if not archive_path.stat().st_size:
-                    raise BuildError(f"{name}: empty CI artifact download")
-                verify_digest(archive_path, source.get("digest"), f"{name} artifact")
-                extract_apk(archive_path, source["apk_pattern"], destination, source)
-        elif source["kind"] == "official-release":
-            download(source["url"], destination, name, source.get("digest"), source["asset_size"])
-            validate_apk(destination, name)
-        else:
-            raise BuildError(f"Unsupported source kind for {name}: {source['kind']}")
+        sources["modules"][name] = fetch_module(name, source, destination)
         print(f"Fetched {name}: {sha256(destination)}")
+    # Record actual fetched inputs, including a post-resolution fallback.
+    write_json(args.sources, sources)
+    write_json(args.versions, version_identity(sources, builder_file_hashes()))
     for qq in sources["qq"]:
         download(qq["url"], qq["path"], f"QQ {qq['version']} ({qq['kind']})")
         validate_apk(qq["path"], "QQ")
@@ -504,7 +563,8 @@ def source_description(source):
     if source["kind"] == "upstream-ci":
         return (f"upstream CI [{source['sha'][:12]}](https://github.com/{source['repo']}/commit/{source['sha']}); "
                 f"[run {source['run_id']}]({source['run_url']}); `{source['artifact_name']}`")
-    return f"**official release** [{source['tag']}]({source['release_url']}); `{source['asset_name']}`"
+    label = "**official release fallback**" if source.get("fallback") else "**official release**"
+    return f"{label} [{source['tag']}]({source['release_url']}); `{source['asset_name']}`"
 
 
 def finalize(args):
@@ -526,10 +586,13 @@ def finalize(args):
     notes = ["## Bundled modules", "", "| Module | Exact source |", "| --- | --- |"]
     for module in modules:
         notes.append(f"| {module['name']} | {source_description(module['source'])} |")
-    release_modules = [m["name"] for m in modules if m["source"]["kind"] == "official-release"]
+    release_modules = [m["name"] for m in modules if m["source"]["kind"] == "official-release" and not m["source"].get("fallback")]
     if release_modules:
         notes.extend(["", ", ".join(release_modules) + " use their latest official releases because their "
                       "public repositories do not publish downloadable APK CI artifacts."])
+    for module in modules:
+        if module["source"].get("fallback"):
+            notes.extend(["", f"- {module['name']}: official release fallback: {module['source']['fallback']['reason']}"])
     notes.extend(["", "MQGA downloads upstream APKs only; no module source is compiled."])
     notes.extend(["", "## QQ and LSPatch", ""])
     for qq in sources["qq"]:
@@ -537,7 +600,7 @@ def finalize(args):
     notes.append(f"- LSPatch: {source_description(sources['lspatch'])}")
     notes.extend(["", f"All {len(modules)} selected module APKs are checked for their package IDs, and their bytes "
                   "are verified inside every patched APK. `modules.json` records the pinned sources and SHA-256 values.",
-                  "", "The six upstream module APKs remain unchanged. The paired-variant verification adds "
+                  "", "The six upstream module APKs remain unchanged. The variant verification adds "
                   "the preset/blank loader identity and configuration policy below. ImPad "
                   "has no internal switch and attempts tablet behavior when loaded. Bundling and integrity verification do not establish "
                   "runtime compatibility or guarantee tablet login / simultaneous sessions.", ""])
@@ -575,7 +638,7 @@ def main():
     for command in ("resolve", "fetch", "finalize"):
         subparser = commands.add_parser(command)
         subparser.add_argument("--sources", default="sources.json")
-        if command == "resolve":
+        if command in ("resolve", "fetch"):
             subparser.add_argument("--versions", default="versions.json")
         if command == "finalize":
             subparser.add_argument("--manifest", default="modules.json")

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build paired QQ editions without rebuilding or altering upstream module APKs."""
+"""Build independently verified QQ editions without altering upstream module APKs."""
 from __future__ import annotations
 
 import argparse
@@ -30,6 +30,86 @@ class PresetError(RuntimeError):
     pass
 
 
+class PresetIncompatible(PresetError):
+    def __init__(self, issues):
+        self.issues = issues
+        super().__init__("; ".join(issue["reason"] for issue in issues))
+
+
+def apk_payload_sha256(path):
+    """Conservative equality of all APK payload entries, not ZIP packing/signature.
+    
+    A re-signed or re-compressed build may have different whole-file bytes.
+    Ignore only Android's conventional v1 signing records; retain all code,
+    manifest, native libraries, resources and Xposed entry metadata.
+    """
+    digest = hashlib.sha256()
+    with zipfile.ZipFile(path) as archive:
+        entries = [e for e in archive.infolist() if not e.is_dir()
+                   and not re.fullmatch(r'META-INF/(?:MANIFEST\.MF|[^/]+\.(?:SF|RSA|DSA|EC))', e.filename, re.I)]
+        if len({e.filename for e in entries}) != len(entries):
+            raise PresetError("Duplicate APK payload entries")
+        for entry in sorted(entries, key=lambda e: e.filename):
+            name = entry.filename.encode("utf-8")
+            digest.update(struct.pack(">I", len(name)))
+            digest.update(name)
+            with archive.open(entry) as stream:
+                body = hashlib.sha256()
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    body.update(block)
+            digest.update(body.digest())
+    return digest.hexdigest()
+
+
+def loader_sha256(jar):
+    with zipfile.ZipFile(jar) as archive:
+        return hashlib.sha256(archive.read(LOADER_ENTRY)).hexdigest()
+
+
+def compatibility_issues(profile, manifest, sources, jar, contracts=None):
+    issues = []
+    modules = manifest.get("modules", [])
+    locked = profile["module_apk_sha256"]
+    if len(modules) != len(locked) or {m["name"] for m in modules} != set(locked):
+        issues.append({"component": "module-set", "reason": "Both editions require the six reviewed modules"})
+    contracts = contracts or {}
+    for module in modules:
+        actual = sha256(module["path"])
+        name = module["name"]
+        if actual != module["sha256"]:
+            raise PresetError(f"{name}: downloaded APK differs from the checked manifest")
+        if actual == locked.get(name):
+            continue
+        expected = contracts.get("module_payload_sha256", {}).get(name)
+        if expected and apk_payload_sha256(module["path"]) == expected:
+            continue
+        issues.append({"component": name, "expected_sha256": locked.get(name),
+                       "actual_sha256": actual,
+                       "reason": f"{name}: latest downloaded APK differs from the reviewed preset adapter; review actual storage keys and lifecycle"})
+    if sha256(jar) != profile["lspatch_sha256"]:
+        expected_loader = contracts.get("loader_sha256")
+        if not expected_loader or loader_sha256(jar) != expected_loader:
+            issues.append({"component": "LSPatch", "reason": "The downloaded LSPatch loader changed; review injection anchors before publishing"})
+    for qq in sources["qq"]:
+        if qq["version"] != profile["reviewed_qq_version"]:
+            issues.append({"component": "QQ", "actual_version": qq["version"],
+                           "reason": f"QQ {qq['version']} has not been reviewed for this preset"})
+    return issues
+
+
+def reviewed_contracts(profile, path="presets/compatibility.json"):
+    if not Path(path).exists():
+        return {}
+    contracts = read_json(path)
+    if contracts.get("profile_id") != profile["profile_id"]:
+        raise PresetError("Compatibility baseline does not belong to the approved profile")
+    if contracts.get("module_apk_sha256") != profile["module_apk_sha256"]:
+        raise PresetError("Compatibility baseline is not bound to the reviewed APKs")
+    if contracts.get("lspatch_sha256") != profile["lspatch_sha256"]:
+        raise PresetError("Compatibility baseline is not bound to the reviewed patcher")
+    return contracts
+
+
 def sha256(path):
     digest = hashlib.sha256()
     with Path(path).open('rb') as stream:
@@ -55,26 +135,15 @@ def canonical(profile):
     return json.dumps(profile, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
 
 
-def validate_profile(profile, manifest, sources, jar):
+def validate_profile(profile, manifest, sources, jar, contracts=None):
     if profile.get('approved') is not True or profile.get('host_package') != 'com.tencent.mobileqq':
         raise PresetError('An explicitly approved QQ preset is required')
     unsigned = {k: v for k, v in profile.items() if k != 'profile_id'}
     if hashlib.sha256(canonical(unsigned)).hexdigest() != profile.get('profile_id'):
         raise PresetError('Preset identity does not match its approved contents')
-    modules = manifest.get('modules', [])
-    locked = profile['module_apk_sha256']
-    if len(modules) != 6 or {m['name'] for m in modules} != set(locked):
-        raise PresetError('Both editions require the six reviewed modules')
-    for module in modules:
-        actual = sha256(module['path'])
-        if actual != module['sha256'] or actual != locked[module['name']]:
-            raise PresetError(f"{module['name']}: latest downloaded APK differs from the reviewed preset adapter. "
-                              'Review its actual keys/lifecycle before publishing paired editions; no stale preset was applied.')
-    if sha256(jar) != profile['lspatch_sha256']:
-        raise PresetError('The downloaded LSPatch loader changed; review injection anchors before publishing')
-    for qq in sources['qq']:
-        if qq['version'] != profile['reviewed_qq_version']:
-            raise PresetError(f"QQ {qq['version']} has not been reviewed for this preset")
+    issues = compatibility_issues(profile, manifest, sources, jar, contracts)
+    if issues:
+        raise PresetIncompatible(issues)
     targets = set()
     values = {}
     for row in profile['writes']:
@@ -317,45 +386,99 @@ def build_loader(profile, source_jar, api, tools_jar, directory, output):
 
 
 def prepare(args):
-    profile = validate_profile(read_json(args.profile), read_json('modules.json'), read_json('sources.json'), args.lspatch)
+    profile = read_json(args.profile)
+    report = {"schema_version": 1, "profile_id": profile.get("profile_id"),
+              "status": "blocked", "issues": [], "runtime_tested_on_device": False}
+    # A blocked preset must not leave stale initializer artifacts available.
+    for name in ("preset-effective.json", "preset-loader.json", "LSPatch-preset.jar"):
+        Path(name).unlink(missing_ok=True)
+    try:
+        validate_profile(profile, read_json('modules.json'), read_json('sources.json'),
+                         args.lspatch, reviewed_contracts(profile))
+    except PresetIncompatible as error:
+        report["issues"] = error.issues
+        write_json("preset-compatibility.json", report)
+        for issue in error.issues:
+            print("::warning::Preset withheld: " + issue["reason"])
+        return
     tools = Path(args.jadx_jar) if args.jadx_jar else fetch_tools(args.tools)
     info = build_loader(profile, Path(args.lspatch), android_api(args.android_jar), tools, args.build_dir, 'LSPatch-preset.jar')
     write_json('preset-effective.json', profile)
     write_json('preset-loader.json', info)
+    report["status"] = "ready"
+    write_json("preset-compatibility.json", report)
     print(f"Prepared preset {profile['profile_id']} with {len(profile['writes'])} typed writes; upstream APK bytes unchanged")
 
 
-def patch(args):
-    profile = validate_profile(read_json('preset-effective.json'), read_json('modules.json'), read_json('sources.json'), 'LSPatch.jar')
-    info = read_json('preset-loader.json')
-    if sha256('LSPatch-preset.jar') != info['preset_patcher_sha256']:
-        raise PresetError('Prepared patcher digest mismatch')
-    modules = read_json('modules.json')['modules']
-    sources = read_json('sources.json')
-    build_id = os.environ.get('GITHUB_RUN_ID', 'local')
-    if not re.fullmatch(r'[A-Za-z0-9_.-]+', build_id):
-        raise PresetError('Invalid build ID')
+def patch_edition(pair, edition, jar, modules, dist, build_id):
+    original = Path(pair["input_path"])
+    if sha256(original) != pair["input_sha256"]:
+        raise PresetError("QQ input changed before patching")
+    with tempfile.TemporaryDirectory(prefix="mqga-patch-") as temporary:
+        run(["java", "-XX:-UsePerfData", "-jar", jar, original, "-m", ",".join(m["path"] for m in modules),
+             "-l", "2", "-o", temporary])
+        outputs = list(Path(temporary).glob("*-lspatched.apk"))
+        if len(outputs) != 1:
+            raise PresetError("Expected exactly one LSPatch output for " + edition)
+        name = f"QQ-{pair['qq_version']}-{pair['qq_kind']}-{build_id}-{edition}.apk"
+        shutil.move(str(outputs[0]), dist / name)
+        pair["variants"][edition] = name
+
+
+def build_inputs():
+    modules = read_json("modules.json")["modules"]
+    if not modules or len({m["name"] for m in modules}) != len(modules):
+        raise PresetError("Invalid selected modules")
+    for module in modules:
+        if sha256(module["path"]) != module["sha256"]:
+            raise PresetError(f"{module['name']}: downloaded APK differs from the checked manifest")
+    sources = read_json("sources.json")
+    build_id = os.environ.get("GITHUB_RUN_ID", "local")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", build_id):
+        raise PresetError("Invalid build ID")
+    return modules, sources, build_id
+
+
+def patch_blank(args):
+    modules, sources, build_id = build_inputs()
     dist = Path(args.dist)
     dist.mkdir(parents=True, exist_ok=True)
-    if list(dist.glob('*.apk')):
-        raise PresetError('Refusing to mix paired outputs with an existing dist directory')
+    if list(dist.glob("*.apk")):
+        raise PresetError("Refusing to mix new outputs with an existing dist directory")
     pairs = []
-    for qq in sources['qq']:
-        original = Path(qq['path'])
-        pair = {'qq_version': qq['version'], 'qq_kind': qq['kind'], 'input_path': str(original),
-                'input_sha256': sha256(original), 'variants': {}}
-        for variant, jar in [('blank', 'LSPatch.jar'), ('preset', 'LSPatch-preset.jar')]:
-            with tempfile.TemporaryDirectory(prefix='mqga-patch-') as temporary:
-                run(['java', '-XX:-UsePerfData', '-jar', jar, original, '-m', ','.join(m['path'] for m in modules),
-                     '-l', '2', '-o', temporary])
-                outputs = list(Path(temporary).glob('*-lspatched.apk'))
-                if len(outputs) != 1:
-                    raise PresetError('Expected exactly one LSPatch output for ' + variant)
-                name = f"QQ-{qq['version']}-{qq['kind']}-{build_id}-{variant}.apk"
-                shutil.move(str(outputs[0]), dist / name)
-                pair['variants'][variant] = name
+    for qq in sources["qq"]:
+        pair = {"qq_version": qq["version"], "qq_kind": qq["kind"], "input_path": qq["path"],
+                "input_sha256": sha256(qq["path"]), "variants": {}}
+        patch_edition(pair, "blank", "LSPatch.jar", modules, dist, build_id)
         pairs.append(pair)
-    write_json('variants-build.json', {'schema_version': 1, 'profile_id': profile['profile_id'], 'pairs': pairs})
+    write_json("variants-build.json", {"schema_version": 2, "profile_id": None,
+                                        "preset_status": "pending", "pairs": pairs})
+
+
+def patch_preset(args):
+    report = read_json("preset-compatibility.json")
+    spec = read_json("variants-build.json")
+    if spec.get("preset_status") != "pending" or any(set(p["variants"]) != {"blank"} for p in spec["pairs"]):
+        raise PresetError("Preset must extend a completed blank build")
+    if report["status"] == "blocked":
+        if not report.get("issues"):
+            raise PresetError("Missing preset incompatibility details")
+        spec["preset_status"] = "blocked"
+        write_json("variants-build.json", spec)
+        return
+    if report["status"] != "ready":
+        raise PresetError("Unexpected preset compatibility status")
+    modules, sources, build_id = build_inputs()
+    profile = read_json("preset-effective.json")
+    validate_profile(profile, {"modules": modules}, sources, "LSPatch.jar", reviewed_contracts(profile))
+    info = read_json("preset-loader.json")
+    if report["profile_id"] != profile["profile_id"] or sha256("LSPatch-preset.jar") != info["preset_patcher_sha256"]:
+        raise PresetError("Prepared patcher identity mismatch")
+    for pair in spec["pairs"]:
+        patch_edition(pair, "preset", "LSPatch-preset.jar", modules, Path(args.dist), build_id)
+    spec["profile_id"] = profile["profile_id"]
+    spec["preset_status"] = "ready"
+    write_json("variants-build.json", spec)
 
 
 def find_apksigner():
@@ -454,13 +577,31 @@ def embedded_original_sha256(apk, expected_size):
 def verify(args):
     from ci_modules import apk_package
     spec = read_json('variants-build.json')
-    loader = read_json('preset-loader.json')
-    profile = read_json('preset-effective.json')
-    modules = read_json('modules.json')['modules']
-    if spec.get('profile_id') != profile.get('profile_id') or loader.get('profile_id') != profile.get('profile_id'):
-        raise PresetError('Paired outputs and loader must refer to the same approved profile')
-    if loader['blank_loader_sha256'] == loader['preset_loader_sha256']:
-        raise PresetError('Preset and blank loaders must differ')
+    report = read_json("preset-compatibility.json")
+    status = spec.get("preset_status")
+    if status not in ("ready", "blocked", "build_failed") or status != report.get("status"):
+        raise PresetError("Missing or inconsistent preset status")
+    paired = status == "ready"
+    editions = ("blank", "preset") if paired else ("blank",)
+    modules = read_json("modules.json")["modules"]
+    for module in modules:
+        if sha256(module["path"]) != module["sha256"]:
+            raise PresetError("Module input changed after patching: " + module["name"])
+    source_loader = loader_sha256("LSPatch.jar")
+    loader = {"blank_loader_sha256": source_loader}
+    profile = None
+    if paired:
+        loader = read_json("preset-loader.json")
+        profile = read_json("preset-effective.json")
+        if spec.get("profile_id") != profile.get("profile_id") or loader.get("profile_id") != profile.get("profile_id") or report.get("profile_id") != profile.get("profile_id"):
+            raise PresetError("Paired outputs and loader must refer to the same approved profile")
+        if source_loader != loader["blank_loader_sha256"] or loader["blank_loader_sha256"] == loader["preset_loader_sha256"]:
+            raise PresetError("Preset and blank loaders must differ; blank must use original loader")
+    elif spec.get("profile_id") is not None or not report.get("issues") or any(Path(p).exists() for p in ("preset-effective.json", "preset-loader.json")):
+        raise PresetError("Blocked preset must not claim an effective profile or loader")
+    source_qq = read_json("sources.json")["qq"]
+    if [(p["qq_version"], p["qq_kind"], p["input_path"]) for p in spec["pairs"]] != [(q["version"], q["kind"], q["path"]) for q in source_qq]:
+        raise PresetError("Output plan does not cover all QQ inputs")
     dist = Path(args.dist)
     expected = {name for pair in spec['pairs'] for name in pair['variants'].values()}
     if {p.name for p in dist.glob('*.apk')} != expected or not expected:
@@ -468,15 +609,15 @@ def verify(args):
     signer = find_apksigner()
     records = []
     for pair in spec['pairs']:
-        if set(pair['variants']) != {'blank', 'preset'} or len(set(pair['variants'].values())) != 2:
-            raise PresetError('Every QQ input requires one distinct preset and blank APK')
+        if set(pair['variants']) != set(editions) or len(set(pair['variants'].values())) != len(editions):
+            raise PresetError('Every QQ input requires exactly its planned editions')
         if sha256(pair['input_path']) != pair['input_sha256']:
             raise PresetError('QQ input changed after paired patching')
         signatures = set()
         origins = set()
-        for edition in ('blank', 'preset'):
+        for edition in editions:
             path = dist / pair['variants'][edition]
-            if apk_package(path) != profile['host_package']:
+            if apk_package(path) != 'com.tencent.mobileqq':
                 raise PresetError('Unexpected QQ package identity')
             certificate = signing_digest(path, signer)
             signatures.add(certificate)
@@ -488,9 +629,9 @@ def verify(args):
                 if origin != pair['input_sha256']:
                     raise PresetError('Embedded QQ bytes differ from the locked original input')
                 origins.add(origin)
-                embedded = {Path(n).name[:-4]: hashlib.sha256(z.read(n)).hexdigest() for n in z.namelist()
-                            if n.startswith('assets/lspatch/modules/') and n.endswith('.apk')}
-                if embedded != {m['package']: m['sha256'] for m in modules}:
+                entries = [n for n in z.namelist() if n.startswith("assets/lspatch/modules/") and n.endswith(".apk")]
+                embedded = {Path(n).name[:-4]: hashlib.sha256(z.read(n)).hexdigest() for n in entries}
+                if len(entries) != len(modules) or embedded != {m['package']: m['sha256'] for m in modules}:
                     raise PresetError('Paired edition contains changed module bytes')
             records.append({'file': path.name, 'edition': edition, 'bytes': path.stat().st_size,
                             'sha256': sha256(path), 'qq_input_sha256': pair['input_sha256'],
@@ -499,29 +640,84 @@ def verify(args):
                             'preset_profile_id': profile['profile_id'] if edition == 'preset' else None})
         if len(signatures) != 1 or len(origins) != 1:
             raise PresetError('The two editions do not share the same signer or embedded QQ base')
-    result = {'schema_version': 1, 'profile_id': profile['profile_id'], 'variants': records,
-              'checks': {'paired_outputs_complete': True, 'same_qq_and_module_inputs': True,
-                         'apk_signatures_valid_and_identical': True, 'blank_original_loader': True,
-                         'preset_initializer_and_payload_present': True},
-              'device_runtime_verified': False, 'simultaneous_login_verified': False}
-    write_json('variants.json', result)
+    result = {"schema_version": 2, "profile_id": spec["profile_id"], "preset_status": status,
+              "variants": records, "checks": {"planned_outputs_complete": True,
+                         "paired_outputs_complete": paired, "same_qq_and_module_inputs": True,
+                         "apk_signatures_valid_and_identical": True, "blank_original_loader": True,
+                         "preset_initializer_and_payload_present": paired},
+              "device_runtime_verified": False, "simultaneous_login_verified": False}
+    write_json("variants.json", result)
+    version_manifest = read_json("versions.json")
+    version_manifest["preset_status"] = status
+    write_json("versions.json", version_manifest)
+    metadata = ["sources.json", "versions.json", "modules.json", "variants.json", "preset-compatibility.json"]
+    if paired:
+        metadata += ["preset-effective.json", "preset-loader.json"]
     sums = [f"{record['sha256']}  {record['file']}" for record in records]
-    sums += [f'{sha256(p)}  {p}' for p in ('sources.json', 'versions.json', 'modules.json', 'variants.json', 'preset-effective.json', 'preset-loader.json')]
-    Path('SHA256SUMS').write_text('\n'.join(sums) + '\n')
+    sums += [f"{sha256(p)}  {p}" for p in metadata]
+    Path("SHA256SUMS").write_text("\n".join(sums) + "\n")
     notes = Path('release-notes.md')
     text = notes.read_text() + '\n## 预设版与空白版\n\n| 版本 | APK | SHA-256 |\n| --- | --- | --- |\n'
     for record in records:
         text += f"| {record['edition']} | `{record['file']}` | `{record['sha256']}` |\n"
-    text += ('\n- 两版使用同一 QQ 底包、同一六模块原始 APK 和同一签名；六模块没有自行编译或修改。\n'
-             '- **preset 预设版**：包含已确认配置和实际首次运行写入器；仅初始化全新/空白的模块或账号配置域。\n'
-             '- **blank 空白版**：使用原始 LSPatch 加载器，不带 MQGA 预设代码；保留模块上游默认值。\n'
-             '- 覆盖安装保留应用数据；空白版不会清除旧预设，也不代表全部 Hook 关闭。两版同包名，不能同时安装。\n'
-             '- 账号、好友和群列表不内置。群打卡、好友点赞、步数及其它缺参项目按已确认方案暂缓；见 preset-effective.json。\n'
-             '- QA 首次使用协议及其它模块正常资格/权限门槛仍需用户自行完成；预设不代替这些操作。\n'
-             '- 初始化日志使用 MQGA-Preset 标签，状态标记在宿主 files/mqga-presets/；失败不会宣称完成。\n'
-             '- 已验证构建、DEX接入、签名、变体和嵌入模块哈希；没有进行 Android 17 / QQ 实机验证，不保证平板并存登录。\n')
+    if paired:
+        text += ("\n- 两版使用同一 QQ 底包、同一六模块原始 APK 和同一签名。\n"
+                 "- **preset**：仅初始化全新或空白模块/账号配置域，保留用户已有配置。\n")
+    else:
+        text += "\n**本次仅发布空白版：预设未通过兼容性或独立构建校验，未注入任何 MQGA 默认配置。**\n"
+        for issue in report["issues"]:
+            text += "- " + issue["reason"] + "\n"
+        text += "\n完整诊断见 preset-compatibility.json。\n"
+    text += ("\n- **blank**：使用原始 LSPatch 加载器，保留模块上游默认值；不会清除旧数据。\n"
+             "- 上游模块未自行编译或修改；签名、内嵌 QQ、模块字节和 loader 已校验。\n"
+             "- 未进行 Android 17 / QQ 实机验证，不保证平板并存登录。\n")
     notes.write_text(text)
-    print(f'Verified {len(records)} APKs as {len(spec["pairs"])} complete preset/blank pairs')
+    print(f"Verified {len(records)} APKs; preset status: {status}")
+    # Stage exactly the verified deliverables; unmatched optional files cannot
+    # fail the Release action or accidentally carry over a stale preset.
+    release = Path("release")
+    if release.exists():
+        raise PresetError("Refusing to reuse an existing release directory")
+    release.mkdir()
+    for record in records:
+        shutil.copy2(dist / record["file"], release / record["file"])
+    for name in metadata + ["SHA256SUMS"]:
+        shutil.copy2(name, release / name)
+
+
+def recover_blank(args):
+    """Discard only failed preset outputs, then require full blank verification.
+
+    Used after a preset-specific build/verification failure, never after shared
+    source acquisition or blank patching fails. The original inputs and all
+    blank APKs still have to pass the same final verification.
+    """
+    spec = read_json("variants-build.json")
+    old_report = read_json("preset-compatibility.json") if Path("preset-compatibility.json").exists() else {}
+    profile = read_json("presets/default.json")
+    for pair in spec["pairs"]:
+        pair["variants"].pop("preset", None)
+    dist = Path(args.dist)
+    for path in dist.glob("*-preset.apk"):
+        path.unlink()
+    for name in ("preset-effective.json", "preset-loader.json", "LSPatch-preset.jar",
+                 "variants.json", "SHA256SUMS"):
+        Path(name).unlink(missing_ok=True)
+    # Final verification may have emitted metadata before failing to stage.
+    if Path("release").exists():
+        shutil.rmtree("release")
+    spec["profile_id"] = None
+    spec["preset_status"] = "build_failed"
+    write_json("variants-build.json", spec)
+    write_json("preset-compatibility.json", {
+        "schema_version": 1, "profile_id": profile["profile_id"],
+        "status": "build_failed", "runtime_tested_on_device": False,
+        "issues": [{"component": "preset-build",
+                    "reason": "Preset preparation, patch, or verification failed. See the failed Actions step; no preset APK is published."}],
+        "prior_compatibility": old_report,
+    })
+    print("::warning::Preset attempt failed; verifying blank edition independently.")
+    verify(args)
 
 
 def main():
@@ -534,12 +730,12 @@ def main():
     prep.add_argument('--jadx-jar')
     prep.add_argument('--tools', default='preset-tools')
     prep.add_argument('--build-dir', default='preset-build')
-    for name in ('patch', 'verify'):
+    for name in ('patch-blank', 'patch-preset', 'verify', 'recover-blank'):
         cmd = sub.add_parser(name)
         cmd.add_argument('--dist', default='dist')
     args = parser.parse_args()
     try:
-        {'prepare': prepare, 'patch': patch, 'verify': verify}[args.command](args)
+        {'prepare': prepare, 'patch-blank': patch_blank, 'patch-preset': patch_preset, 'verify': verify, 'recover-blank': recover_blank}[args.command](args)
     except (PresetError, OSError, KeyError, ValueError, subprocess.CalledProcessError, zipfile.BadZipFile) as error:
         print('Preset build failed: ' + str(error), file=sys.stderr)
         return 1

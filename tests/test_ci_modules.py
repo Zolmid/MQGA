@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
 
@@ -65,6 +66,60 @@ class ModuleInputsTests(unittest.TestCase):
         self.assertEqual(source["run_id"], 5)
         self.assertEqual(source["artifact_id"], 50)
         self.assertFalse(any("/runs/8/" in call or "/runs/7/" in call for call in calls))
+
+    def fake_api(self, *, artifact_available=False, ambiguous=False, api_error=None):
+        def api(endpoint):
+            if endpoint == "repos/cinit/QAuxiliary":
+                return {"default_branch": "main"}
+            if "/workflows/" in endpoint:
+                if api_error:
+                    raise api_error
+                return {"workflow_runs": [run(5)]}
+            if "/runs/5/" in endpoint:
+                values = [artifact(50, 5, expired=not artifact_available)]
+                if ambiguous:
+                    values.append(artifact(51, 5))
+                return {"artifacts": values}
+            if endpoint.endswith("/releases/latest"):
+                return {"tag_name": "v1.6.1", "id": 5, "html_url": "https://example.test/release",
+                        "assets": [{"id": 42, "name": "QAuxv-v1.6.1-arm64.apk", "size": 123,
+                                    "browser_download_url": "https://example.test/qa.apk"}]}
+            self.fail("Unexpected API call " + endpoint)
+        return api
+
+    def test_ci_preferred_and_official_fallback_when_expired(self):
+        spec = ci.MODULES["QAuxiliary"]
+        source = ci.resolve_module("QAuxiliary", spec, self.fake_api(artifact_available=True))
+        self.assertEqual(source["kind"], "upstream-ci")
+        source = ci.resolve_module("QAuxiliary", spec, self.fake_api())
+        self.assertEqual(source["kind"], "official-release")
+        self.assertEqual(source["package"], spec["package"])
+        self.assertIn("no unexpired", source["fallback"]["reason"])
+
+    def test_ci_access_denial_can_fallback_but_integrity_ambiguity_cannot(self):
+        spec = ci.MODULES["QAuxiliary"]
+        api = self.fake_api(api_error=ci.GitHubAPIError("unavailable", 403))
+        self.assertEqual(ci.resolve_module("QAuxiliary", spec, api)["kind"], "official-release")
+        with self.assertRaisesRegex(ci.BuildError, "multiple matching"):
+            ci.resolve_module("QAuxiliary", spec, self.fake_api(artifact_available=True, ambiguous=True))
+        with self.assertRaises(ci.GitHubAPIError):
+            ci.resolve_module("QAuxiliary", spec, self.fake_api(api_error=ci.GitHubAPIError("server error", 500)))
+
+    def test_download_expiry_fallback_retains_attempted_ci_and_correct_source(self):
+        source = {"kind": "upstream-ci", "repo": "cinit/QAuxiliary", "artifact_id": 50}
+        fallback = {"kind": "official-release", "url": "https://example.test/qa.apk", "asset_size": 1}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "QAuxiliary.apk"
+            with mock.patch.object(ci, "fetch_ci_artifact", side_effect=ci.GitHubAPIError("expired", 410)), \
+                    mock.patch.object(ci, "resolve_fallback", return_value=fallback) as choose, \
+                    mock.patch.object(ci, "download"), mock.patch.object(ci, "validate_apk"):
+                self.assertIs(ci.fetch_module("QAuxiliary", source, path), fallback)
+                self.assertEqual(choose.call_args.kwargs["attempted"], source)
+            with mock.patch.object(ci, "fetch_ci_artifact", side_effect=ci.BuildError("digest mismatch")), \
+                    mock.patch.object(ci, "resolve_fallback") as choose:
+                with self.assertRaisesRegex(ci.BuildError, "digest mismatch"):
+                    ci.fetch_module("QAuxiliary", source, path)
+                choose.assert_not_called()
 
     def test_ambiguous_artifacts_fail(self):
         with self.assertRaisesRegex(ci.BuildError, "multiple matching"):

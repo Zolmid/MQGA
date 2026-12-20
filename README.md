@@ -17,7 +17,7 @@
 | [TSBattery](https://github.com/fankes/TSBattery) | 最新成功上游 CI | 默认分支 push/manual 构建，legacy release APK |
 | [ImPad](https://github.com/NKU100/ImPad) | 最新成功上游 CI | 默认分支 APK 构建中的 impad-module-apk，release APK |
 
-上游 CI 只选成功、未过期且来源明确的产物，不选 PR 构建。下载失败、空 APK、包名不符或不唯一的匹配均直接失败，不会把其他来源的包默认为 CI。
+上游 CI 只选成功、未过期且来源明确的产物，不选 PR 构建。CI 不存在、过期或返回 403/404/410 时允许回退至同模块的最新官方 release，并保留回退原因和已尝试的 CI 来源。摘要不符、空 APK、包名不符或不唯一的匹配仍失败，不会将非 CI 包标为 CI。
 
 统一来源规则：有已验证的上游 APK CI 就取最新成功构建；没有的取最新官方发布包。QFun、QWish、XAutoDaily 的来源明确记录为官方发布包。六个上游模块的 APK 保持原字节，不自行编译模块源码；构建中编译的是 MQGA 自己的配置初始化器，并将其接入预设版的 LSPatch loader。
 
@@ -28,7 +28,7 @@
 | 预设版 | `QQ-…-preset.apk` | 带已确认的默认配置和运行时初始化器；只对新建或空白的模块配置域首次写入 |
 | 空白版 | `QQ-…-blank.apk` | 使用原 LSPatch loader，不注入 MQGA 自定义配置，沿用模块上游默认 |
 
-两版使用同一次锁定、下载的 QQ 和六模块 APK，包名与签名一致，作为同一应用的两种更新选择，不能同时安装为两个应用。发布前核对配对关系、输入 APK、模块字节、签名和 loader 差异；全部校验通过后才发布完整的两个版本。
+两版使用同一次锁定、下载的 QQ 和六模块 APK，包名与签名一致，作为同一应用的两种更新选择，不能同时安装为两个应用。发布前核对配对关系、输入 APK、模块字节、签名和 loader 差异；预设完全兼容且两版校验均通过时发布两版；预设不兼容或独立预设构建失败时，仅发布单独通过全部完整性校验的空白版，并注明原因。不发布部分配置或伪装成预设的 APK。
 
 空白版保留上游的实际默认行为：TSBattery 基础省电策略默认运行，ImPad 成功加载并匹配规则后会尝试平板行为。覆盖安装空白版会保留 QQ 原有的 MMKV、SharedPreferences、JSON 等数据，不会清除之前的预设或用户设置。
 
@@ -46,25 +46,25 @@ TSBattery 的停用开关是反向布尔：本预设将 `disable_all_hook` 设�
 
 QA 自身的使用协议仍需用户在设备上确认；初始化器不代为接受协议，也不写入协议接受记录。配置已写入不等于框架加载、模块授权和每个功能的运行条件已经全部满足。
 
-## 精确版本兼容门
+## 独立构建与预设兼容门
 
-来源解析继续获取最新可用 CI 或官方发布包；预设适配则受已经审阅的精确 APK / LSPatch 哈希约束。当前配置以 QQ 9.3.85、JingMatrix/LSPatch v1.2 / 487 及 `presets/default.json` 中的六模块哈希为基线。QFun、QWish、XAutoDaily 的混淆入口和存储格式不能按版本名称相近就认定兼容。
+每次运行锁定最新可用 CI / 官方发布包，独立生成空白版，再检查预设。预设保留原先明确确认的 182 项配置（QQ 9.3.85 和 `presets/default.json` 对应的原始 APK）。全文件哈希变化时，还比对经过原版 APK 实际生成的 `presets/compatibility.json`：仅允许 APK 内全部代码、资源、Manifest、native 库和 Xposed 入口等有效载荷完全一致的重新压缩/签名，或原始 loader DEX 完全一致的打包器更新。真实代码/配置变更仍需复核，不能仅凭相似版本号或存在某个字符串推断兼容。
 
-新下载的模块或打包器字节与已审阅哈希不匹配时，`prepare` 阶段失败并要求复核映射。commit/run 标识用于溯源；标识变化但 APK 字节与哈希相同，不构成新的配置映射。不会静默使用旧包冒充最新版本，也不会为继续打包而重编上游模块、取消哈希校验或跳过初始化适配。改变模块集合、QQ 或打包器版本时，同样需要检查该组合能否使用当前预设。
+`preset-compatibility.json` 列出所有不兼容项和状态：`ready`、`blocked` 或 `build_failed`。任何缺失/损坏的必要输入或无法验证的空白版仍使构建失败。正常兼容的预设包含完整配置，不兼容时不继续写旧键、不擅自删减配置或伪造成功；失败的预设不进入发布目录。下次运行继续尝试，即使关闭强制构建。
 
-仓库中的静态校验和构建验证不代表已完成 Android 17 / QQ 9.3.85 实机功能验证。ImPad + QA ForcePad 保留为所选的平板尝试方案，之前的互踢问题尚未证实解决；需要在设备上检查加载、首次写入、账号切换和手机/平板同时在线的实际结果。
+2026-12-20 复核 Build #12：QQ 更新到 9.3.95，QA、QFun、QWish、TSBattery、ImPad APK 变化；尤其 QWish 3.1.2 的混淆 FastKV Builder 类不再是原先适配器对应的实现。保留预设的阻止机制，不能盲目更新批准哈希。当前不保证最新 QQ 的完整预设适配，更不代表 Android 17 实机通过。ImPad + QA ForcePad 仍是平板尝试方案，互踢问题没有实机验证结论。
 
 ## 使用与分支验证
 
 `config.yml` 控制模块打包开关和 QQ 来源；当前预设针对完整六模块组合，改变组合需要同步复核配置。提交到 main 会自动构建并发布，也可在 **Actions → Release → Run workflow** 手动执行。保留每周四 01:30 UTC 的自动运行计划；“最新”指每次运行时解析的最新可用来源。
 
-Release 的 `publish` 输入默认为 `true`。设为 `false` 时仍执行真实下载、打包和两版校验，只保存 Actions 产物，不创建 Release。`workflow_call` 使用相同输入与默认值，main 的 push 和定时运行保持正常发布。
+Release 的 `publish` 输入默认为 `true`。设为 `false` 时仍执行真实下载、打包和可用版本校验，只保存 Actions 产物，不创建 Release。`workflow_call` 使用相同输入与默认值，main 的 push 和定时运行保持正常发布。
 
 非 main 分支的 push 和 **Actions → Preset Check** 会调用该分支、该提交的同一条可复用构建流程，固定传入 `force: true`、`publish: false`。验证分支流程与正式流程使用同一套构建和发布前校验代码。
 
 自定义 QQ 可在 **Actions → Custom** 填写版本号和 APK 直链，或填写 Release 的 `qq_version` 与 `qq_url` 两项。自定义输入同样经过预设兼容门，不会绕过当前已审阅的 QQ / 模块范围。
 
-`force.enable: true` 保留每次执行均打包的行为。设为 `false` 后，只有来源、配置或构建配方变化才打包。更新判断包括 `presets/default.json`、`preset-runtime/` 下所有 Java 源码和编译用声明、`.github/scripts/ci_presets.py` 及工作流文件。
+`force.enable: true` 保留每次执行均打包的行为。设为 `false` 后，只有来源、配置、构建配方变化，或上次没有得到完整预设才打包。更新判断包括 `presets/default.json`、`preset-runtime/` 下所有 Java 源码和编译用声明、`.github/scripts/ci_presets.py` 及工作流文件。
 
 ## 产物与校验
 
@@ -72,13 +72,14 @@ Release 的 `publish` 输入默认为 `true`。设为 `false` 时仍执行真实
 
 Release 包含：
 
-- 每个 QQ 输入对应的预设版和空白版 APK。
+- 每个 QQ 输入对应的已验证空白版 APK；符合完整预设兼容/构建条件时另外包含预设版。
 - `sources.json`：锁定的下载与源码来源。
 - `versions.json`：版本和构建配方身份，用于更新判断。
 - `modules.json`：实际打入的模块、包名、版本、来源和 SHA-256。
 - `variants.json`：配对版本与对应的安装包校验信息。
-- `preset-effective.json`：随预设版封装的已确认配置及解析结果；它不是手机上的执行日志。
-- `preset-loader.json`：本次初始化器与 loader 构建记录。
+- `preset-compatibility.json`：预设兼容性状态和全部失配原因。
+- `preset-effective.json`（仅有预设版时）：随预设版封装的已确认配置及解析结果；它不是手机上的执行日志。
+- `preset-loader.json`（仅有预设版时）：本次初始化器与 loader 构建记录。
 - `SHA256SUMS`：发布文件的校验和。
 
 Actions 另保留下载的六个模块 APK，便于核对同一构建使用的文件。
@@ -87,7 +88,7 @@ Actions 另保留下载的六个模块 APK，便于核对同一构建使用的�
 
 ## 跨仓库 CI 下载权限
 
-默认使用工作流 token。当前仓库此前已成功下载 QA 与 TSBattery 的跨仓库 CI 产物；若后续 GitHub 对上游产物返回认证或权限错误，可配置具有相应上游 Actions 读取权限的 `CI_ARTIFACT_TOKEN` secret。下载失败会直接显示原因，不会发布缺模块的安装包。
+默认使用工作流 token。当前仓库此前已成功下载 QA 与 TSBattery 的跨仓库 CI 产物；若后续 GitHub 对上游产物返回认证或权限错误，可配置具有相应上游 Actions 读取权限的 `CI_ARTIFACT_TOKEN` secret。CI 不可访问时尝试对应官方发布包；官方包也不可用或校验不通过时失败，不会发布缺模块的安装包。
 
 ## 本地验证
 
@@ -95,7 +96,7 @@ Actions 另保留下载的六个模块 APK，便于核对同一构建使用的�
 python3 -m unittest discover -s tests -v
 ```
 
-下载器和原模块字节校验器位于 `.github/scripts/ci_modules.py`。预设构建器位于 `.github/scripts/ci_presets.py`，依次执行 `prepare`、`patch`、`verify`。`prepare` 只在精确输入通过兼容门后编译 MQGA 初始化器，使用固定并验证过的 JADX 1.5.6 处理 loader；`patch` 从同一组输入生成两版；`verify` 生成版本清单与校验和。
+下载器和原模块字节校验器位于 `.github/scripts/ci_modules.py`。预设构建器位于 `.github/scripts/ci_presets.py`，依次执行 `patch-blank`、`prepare`、`patch-preset`、`verify`；仅预设步骤失败时使用 `recover-blank` 独立验证空白版。`prepare` 只在精确输入通过兼容门后编译 MQGA 初始化器，使用固定并验证过的 JADX 1.5.6 处理 loader；`patch-blank` 和 `patch-preset` 从同一组输入生成可用版本；`verify` 生成版本清单与校验和。
 
 构建使用 JDK 21、Android SDK platform / build-tools；SDK 的 `android.jar` 用于编译，`aapt2` / `apkanalyzer` 用于检查 APK 身份，签名验证使用 Android 构建工具。六个上游 APK 的原始字节在这一过程保持不变。
 

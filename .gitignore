@@ -18,3 +18,5 @@ SHA256SUMS
 preset-build/
 preset-tools/
 variants-build.json
+preset-compatibility.json
+release/
