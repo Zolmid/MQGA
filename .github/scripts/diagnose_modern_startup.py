@@ -225,6 +225,15 @@ def observe(label, apk):
             print(f"{label} CRASH_EVIDENCE exit_reasons={','.join(sorted(crashes)) or 'none'} "
                   f"target_in_crash_buffer={target_lines} "
                   f"native_link_error={target_lines and 'UnsatisfiedLinkError' in crash_buffer}")
+            for block in re.split(r"(?=FATAL EXCEPTION:)", crash_buffer):
+                process = re.search(r"Process: (" + target + r"),", block)
+                if process is None or "FATAL EXCEPTION:" not in block:
+                    continue
+                exceptions = re.findall(r"(?:Caused by:\s+|AndroidRuntime:\s+)"
+                                        r"((?:java|android|kotlin)\.[A-Za-z0-9_.$]+(?:Error|Exception))(?=[:\s]|$)", block)
+                frames = re.findall(r"\bat (io\.github\.qauxv\.[A-Za-z0-9_.$]+)\(", block)
+                print(f"{label} JAVA_CRASH process={process.group(1)} exceptions={','.join(exceptions) or 'unreported'} "
+                      f"qauxiliary_frames={','.join(frames[:6]) or 'none'}")
             if "ANR" in crashes:
                 last = adb("shell", "dumpsys", "activity", "lastanr").stdout
                 processes = sorted(set(re.findall(r"process=(" + target + r")\b[^\n]*reason=\d+\s*\(ANR\)",

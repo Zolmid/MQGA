@@ -28,6 +28,10 @@ INPUTS = {
               "d1e2f14a6851822874a6753041ea5681f91ad33e7ec0d9fd264d52f174b8b409"),
 }
 
+PREVIOUS_QWISH = (901111350, "f85ee390da2729b0c4458f528836b8866651775baec2ec67f7ede1b5e3701aba",
+                  "f85ee390da2729b0c4458f528836b8866651775baec2ec67f7ede1b5e3701aba",
+                  "64f664c7997dfd3ad6424408c5a544e5954acb5281c50249d5f6061fb4ee123f")
+
 
 def fetch_modules(directory):
     selection = os.environ.get("DIAGNOSTIC_MODULES")
@@ -38,9 +42,15 @@ def fetch_modules(directory):
 
     def fetch(name):
         spec = ci.MODULES[name]
-        locked_id, archive_digest, apk_digest, certificate = INPUTS[name]
+        previous_qwish = name == "QWish" and os.environ.get("DIAGNOSTIC_QWISH_BASELINE") == "3.1.3"
+        locked_id, archive_digest, apk_digest, certificate = PREVIOUS_QWISH if previous_qwish else INPUTS[name]
         try:
-            source = ci.resolve_module(name, spec)
+            if previous_qwish:
+                source = ci.resolve_release(spec["repo"], spec["asset_pattern"],
+                                            api=lambda _: ci.github_api(f"repos/{spec['repo']}/releases/tags/313-3.1.3"))
+                print("QWish comparison uses the locked official 3.1.3 release")
+            else:
+                source = ci.resolve_module(name, spec)
         except ci.BuildError as error:
             raise ci.BuildError(f"{name}: official input resolution failed ({type(error).__name__})") from None
         actual_id = source.get("artifact_id", source.get("asset_id"))

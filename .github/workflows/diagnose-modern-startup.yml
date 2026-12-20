@@ -2,7 +2,7 @@ name: Isolate Classic startup performance
 
 on:
   push:
-    branches: [mqga/diagnose-classic-pair]
+    branches: [mqga/diagnose-classic-failures]
 
 permissions:
   contents: read
@@ -19,13 +19,16 @@ jobs:
         include:
           - group: QAuxiliary
             modules: QAuxiliary
-          - group: QWish
+            qwish: current
+          - group: QWish 3.1.3 baseline
             modules: QWish
+            qwish: '3.1.3'
     env:
       PYTHONUNBUFFERED: '1'
       QQ_LATEST_ENABLE: 'true'
       DIAGNOSTIC_CHANNEL: classic
       DIAGNOSTIC_MODULES: ${{ matrix.modules }}
+      DIAGNOSTIC_QWISH_BASELINE: ${{ matrix.qwish }}
       MQGA_AVD_CORES: '4'
       MQGA_AVD_MEMORY_MIB: '4096'
     steps:
