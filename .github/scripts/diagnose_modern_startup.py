@@ -209,6 +209,23 @@ def observe(label, apk):
             print(f"{label} CRASH_EVIDENCE exit_reasons={','.join(sorted(crashes)) or 'none'} "
                   f"target_in_crash_buffer={target_lines} "
                   f"native_link_error={target_lines and 'UnsatisfiedLinkError' in crash_buffer}")
+            if "ANR" in crashes:
+                last = adb("shell", "dumpsys", "activity", "lastanr").stdout
+                target = re.escape(PACKAGE) + r"(?::[A-Za-z0-9_.$-]+)?"
+                processes = sorted(set(re.findall(r"process=(" + target + r")\b[^\n]*reason=\d+\s*\(ANR\)",
+                                                   exits.stdout)))
+                reason = re.search(r"Reason:\s*([^\n]+)", last, re.I)
+                events = adb("logcat", "-b", "events", "-d", "-s", "am_anr:I").stdout
+                kind = "unclassified"
+                details = [reason.group(1)] if reason else []
+                details.extend(line for line in events.splitlines() if PACKAGE in line)
+                for phrase in ("input dispatching timed out", "executing service", "broadcast", "content provider"):
+                    if any(phrase in detail.lower() for detail in details):
+                        kind = phrase
+                        break
+                memory = adb("shell", "cat", "/proc/meminfo").stdout
+                memory_summary = " ".join(re.findall(r"^(?:MemTotal|MemAvailable):\s+\d+\s+kB$", memory, re.M))
+                print(f"{label} ANR_SUMMARY processes={','.join(processes) or 'unreported'} kind={kind} {memory_summary}")
             raise DiagnosticError(f"{label} startup generated a crash or ANR")
 
 
@@ -236,6 +253,11 @@ def smoke(directory):
         if run("avdmanager", "create", "avd", "--name", name, "--package", image, "--force",
                input_text="no\n", timeout=60).returncode:
             raise DiagnosticError(f"AVD creation failed for {image}")
+        if os.environ.get("DIAGNOSTIC_TRACE_ONLY") == "true":
+            with emulator(binary, directory, name):
+                observe("diagnostic", candidate)
+            print("DIAGNOSTIC_TRACE_NO_ANR")
+            return
         try:
             with emulator(binary, directory, name):
                 observe("official", original)
