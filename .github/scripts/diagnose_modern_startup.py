@@ -180,7 +180,16 @@ def observe(label, apk):
         print(f"{label} {phase} LAUNCH_RESULT adb_exit={result.returncode} status={status_label} "
               f"wait_ms={wait.group(1) if wait else 'unreported'} error={error_label}")
         if result.returncode or status_label != "ok":
-            print(f"{label} {phase} post_launch_foreground={foreground()}")
+            current = foreground()
+            print(f"{label} {phase} post_launch_foreground={current}")
+            if os.environ.get("DIAGNOSTIC_TRACE_ONLY") == "true" and status_label == "timeout" and current:
+                for _ in range(seconds // 5):
+                    time.sleep(5)
+                    if not foreground():
+                        print(f"{label} {phase} POST_TIMEOUT_PROCESS_LOST")
+                        break
+                else:
+                    print(f"{label} {phase} POST_TIMEOUT_UI_OBSERVED {check_screen()}")
             raise DiagnosticError(f"{label} {phase} launcher start failed")
         for _ in range(seconds // 5):
             time.sleep(5)
