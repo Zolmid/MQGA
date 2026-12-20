@@ -98,9 +98,9 @@ def build(directory):
 
 
 @contextmanager
-def emulator(directory, name):
+def emulator(binary, directory, name):
     with (directory / "emulator.log").open("w") as log:
-        process = subprocess.Popen(["emulator", "-avd", name, "-port", "5554", "-no-window", "-no-audio",
+        process = subprocess.Popen([binary, "-avd", name, "-port", "5554", "-no-window", "-no-audio",
                                     "-no-snapshot", "-no-boot-anim", "-wipe-data", "-gpu", "swiftshader_indirect",
                                     "-memory", "3072", "-partition-size", "8192"], stdout=log,
                                    stderr=subprocess.STDOUT)
@@ -197,14 +197,18 @@ def observe(label, apk):
 def smoke(directory):
     build_meta = f"image_runner={os.environ.get('ImageVersion', 'unknown')} commit={os.environ.get('GITHUB_SHA', 'local')}"
     print(build_meta)
-    if not os.access("/dev/kvm", os.R_OK | os.W_OK) or run("emulator", "-accel-check").returncode:
+    sdk = Path(os.environ["ANDROID_HOME"])
+    binary = sdk / "emulator" / "emulator"
+    if not os.access(binary, os.X_OK):
+        raise DiagnosticError("Android SDK emulator binary is unavailable")
+    if not os.access("/dev/kvm", os.R_OK | os.W_OK) or run(binary, "-accel-check").returncode:
         raise EnvironmentUnavailable("KVM access or emulator acceleration unavailable")
+    print("KVM_ACCELERATION_AVAILABLE")
     original = directory / "QQ-9.5.0.apk"
     candidate, = directory.glob("*-lspatched.apk")
     os.environ["ANDROID_AVD_HOME"] = str(directory / "avd")
     Path(os.environ["ANDROID_AVD_HOME"]).mkdir(exist_ok=True)
     for index, image in enumerate(IMAGES):
-        sdk = Path(os.environ["ANDROID_HOME"])
         properties = sdk.joinpath(*image.split(";")) / "source.properties"
         if run("sdkmanager", "--install", image, timeout=420).returncode or not properties.is_file():
             raise DiagnosticError(f"Failed to install or identify emulator image {image}")
@@ -215,13 +219,13 @@ def smoke(directory):
                input_text="no\n", timeout=60).returncode:
             raise DiagnosticError(f"AVD creation failed for {image}")
         try:
-            with emulator(directory, name):
+            with emulator(binary, directory, name):
                 observe("official", original)
         except EnvironmentUnavailable:
             if index + 1 < len(IMAGES):
                 continue
             raise
-        with emulator(directory, name):
+        with emulator(binary, directory, name):
             observe("diagnostic", candidate)
         print("DIAGNOSTIC_STARTUP_VERIFIED account=unused signature_bypass=disabled")
         return
