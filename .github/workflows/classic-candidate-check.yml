@@ -20,35 +20,51 @@ jobs:
           persist-credentials: false
       - run: python3 -m unittest discover -s tests -v
 
-  official-download:
-    name: Verify locked official QQ download
+  build-and-smoke:
+    name: Verify Classic download, build and startup
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 32
+    permissions:
+      actions: read
+      contents: read
     env:
       QQ_LATEST_ENABLE: 'true'
+      DIAGNOSTIC_CHANNEL: classic
+      PYTHONUNBUFFERED: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - run: |
-          python3 - <<'PY'
-          import os
-          import sys
-          from pathlib import Path
-
-          sys.path.insert(0, '.github/scripts')
-          import ci_modules as ci
-
-          host, = ci.resolve_qq()
-          expected = 'd06888125501b022828e30608679e671b1996372f13704f29cb8aa6ffbc4c733'
-          if (host['version'], host['size'], host['digest']) != ('9.5.0', 409594976, 'sha256:' + expected):
-              raise SystemExit('Official source differs from the locked Build #14 host')
-          path = Path(os.environ['RUNNER_TEMP']) / 'QQ-9.5.0-official.apk'
-          try:
-              ci.download(host['url'], path, 'QQ official 9.5.0', host['digest'], host['size'],
-                          validate=ci.validate_apk)
-          except ci.BuildError as error:
-              raise SystemExit(str(error)) from None
-          finally:
-              path.unlink(missing_ok=True)
-          PY
+      - name: Check out the temporary Build 14 comparison tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: 8cd59e5fa710d996440c85ae2cbf954af4c9ea83
+          path: diagnostic-tools
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+        with:
+          packages: 'platform-tools emulator build-tools;35.0.0'
+          log-accepted-android-sdk-licenses: false
+      - name: Run the frozen comparison using the PR build scripts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          echo "head=$PR_HEAD base=$PR_BASE tested_merge=$(git rev-parse HEAD)"
+          harness="$RUNNER_TEMP/mqga-comparison-tools"
+          mkdir -p "$harness"
+          cp diagnostic-tools/.github/scripts/{diagnose_modern_startup,classic_diagnostic_inputs}.py "$harness/"
+          export PYTHONPATH="$GITHUB_WORKSPACE/.github/scripts"
+          python3 "$harness/diagnose_modern_startup.py" build
+          unset GH_TOKEN
+          if test -c /dev/kvm; then
+            sudo chgrp "$(id -gn)" /dev/kvm
+            sudo chmod g+rw /dev/kvm
+          fi
+          python3 "$harness/diagnose_modern_startup.py" smoke
