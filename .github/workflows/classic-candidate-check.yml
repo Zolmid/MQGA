@@ -32,6 +32,8 @@ jobs:
       QQ_LATEST_ENABLE: 'true'
       DIAGNOSTIC_CHANNEL: classic
       PYTHONUNBUFFERED: '1'
+      MQGA_AVD_CORES: '4'
+      MQGA_AVD_MEMORY_MIB: '4096'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -39,7 +41,7 @@ jobs:
       - name: Check out the temporary Build 14 comparison tools
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 8cd59e5fa710d996440c85ae2cbf954af4c9ea83
+          ref: 9f147014d2ec76a2488466832f3cc9b40ea037b3
           path: diagnostic-tools
           persist-credentials: false
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
