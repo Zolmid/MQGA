@@ -60,10 +60,14 @@ def build(directory):
     if ci.apk_package(original) != PACKAGE or ci.apk_package(module) != "io.github.haperwu.modernqq":
         raise DiagnosticError("Input package ID differs from the diagnostic recipe")
 
-    with (directory / "patcher.log").open("w") as log:
+    patcher_log = directory / "patcher.log"
+    with patcher_log.open("w") as log:
         result = subprocess.run(["java", "-jar", patcher, original, "-m", module, "-l", "0", "-o", directory],
                                 stdout=log, stderr=subprocess.STDOUT, timeout=120, check=False)
     if result.returncode:
+        message = re.search(r"\b(java\.[\w.$]+(?:Error|Exception))\b", patcher_log.read_text(errors="replace"))
+        if message:
+            print(f"Patcher exception: {message.group(1)}")
         raise DiagnosticError(f"Diagnostic packaging failed with exit {result.returncode}")
     candidate, = directory.glob("*-lspatched.apk")
     signer = presets.find_apksigner()

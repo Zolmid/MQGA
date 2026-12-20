@@ -29,6 +29,12 @@ jobs:
           if test -c /dev/kvm; then ls -l /dev/kvm; else echo 'KVM device absent'; fi
           df -Pk "$RUNNER_TEMP"
 
+      - name: Set up JDK 21 for the locked patcher
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
       - name: Prepare Android tools
         uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
         with:
