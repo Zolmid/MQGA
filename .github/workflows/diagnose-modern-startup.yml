@@ -1,8 +1,8 @@
-name: Diagnose QQ candidate startup
+name: Isolate Classic startup performance
 
 on:
   push:
-    branches: [mqga/diagnose-classic-startup]
+    branches: [mqga/diagnose-classic-modules]
 
 permissions:
   contents: read
@@ -10,13 +10,24 @@ permissions:
 
 jobs:
   startup:
-    name: Verify and compare official QQ and diagnostic Classic startup
+    name: Diagnose startup with ${{ matrix.group }}
     runs-on: ubuntu-24.04
     timeout-minutes: 32
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: QAuxiliary and QWish
+            modules: QAuxiliary,QWish
+          - group: QFun, XAutoDaily, TSBattery and ImPad
+            modules: QFun,XAutoDaily,TSBattery,ImPad
     env:
       PYTHONUNBUFFERED: '1'
       QQ_LATEST_ENABLE: 'true'
       DIAGNOSTIC_CHANNEL: classic
+      DIAGNOSTIC_MODULES: ${{ matrix.modules }}
+      MQGA_AVD_CORES: '4'
+      MQGA_AVD_MEMORY_MIB: '4096'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

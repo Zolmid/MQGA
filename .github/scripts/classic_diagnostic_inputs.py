@@ -1,6 +1,7 @@
 """Frozen upstream Classic inputs for the private startup comparison."""
 
 from concurrent.futures import ThreadPoolExecutor
+import os
 
 import ci_modules as ci
 
@@ -29,6 +30,12 @@ INPUTS = {
 
 
 def fetch_modules(directory):
+    selection = os.environ.get("DIAGNOSTIC_MODULES")
+    names = selection.split(",") if selection else list(INPUTS)
+    if len(names) != len(set(names)) or any(name not in INPUTS for name in names):
+        raise ci.BuildError("Invalid diagnostic module selection")
+    print(f"CLASSIC_TEST_MODULES {','.join(names)}")
+
     def fetch(name):
         spec = ci.MODULES[name]
         locked_id, archive_digest, apk_digest, certificate = INPUTS[name]
@@ -49,4 +56,4 @@ def fetch_modules(directory):
         return path, apk_digest, certificate, spec["package"]
 
     with ThreadPoolExecutor(max_workers=3) as pool:
-        return list(pool.map(fetch, INPUTS))
+        return list(pool.map(fetch, names))
