@@ -47,6 +47,10 @@ def artifact(artifact_id, run_id, name=None, **changes):
 
 
 class DownloadTests(unittest.TestCase):
+    def test_github_redirect_failure_hides_signed_query(self):
+        signed = 'Get "https://example.test/archive.zip?sig=private&expiry=123": Forbidden'
+        self.assertEqual(ci.redact(signed), 'Get "https://example.test/archive.zip?[REDACTED]": Forbidden')
+
     def test_official_host_resolution_locks_size_and_digest(self):
         metadata = {"version_name": "9.5.0", "url": "http://example.test/qq.apk",
                     "size_byte": "123", "sha256": "A" * 64}

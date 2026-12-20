@@ -15,6 +15,7 @@ from zipfile import ZipFile
 
 import ci_modules as ci
 import ci_presets as presets
+from classic_diagnostic_inputs import fetch_modules
 
 
 PACKAGE = "com.tencent.mobileqq"
@@ -47,22 +48,27 @@ def adb(*arguments, timeout=20):
 
 def build(directory):
     original = directory / "QQ-9.5.0.apk"
-    module = directory / "ModernQQ.apk"
     patcher = directory / "LSPatch.jar"
     host, = ci.resolve_qq()
     if (host["version"], host["digest"], host["size"]) != ("9.5.0", "sha256:" + OFFICIAL_HASH, 409594976):
         raise DiagnosticError("Tencent metadata differs from the frozen diagnostic input")
     ci.download(host["url"], original, "Official QQ", host["digest"], host["size"], validate=ci.validate_apk)
-    ci.download("https://github.com/HaperWu/ModernQQ/releases/download/29-1.0.3/ModernQQ-v1.0.3.apk",
-                module, "ModernQQ", "sha256:" + MODULE_HASH, 4874229, validate=ci.validate_apk)
+    if os.environ.get("DIAGNOSTIC_CHANNEL") == "classic":
+        modules = fetch_modules(directory)
+    else:
+        module = directory / "ModernQQ.apk"
+        ci.download("https://github.com/HaperWu/ModernQQ/releases/download/29-1.0.3/ModernQQ-v1.0.3.apk",
+                    module, "ModernQQ", "sha256:" + MODULE_HASH, 4874229, validate=ci.validate_apk)
+        modules = [(module, MODULE_HASH, MODULE_SIGNER, "io.github.haperwu.modernqq")]
     ci.download("https://github.com/JingMatrix/LSPatch/releases/download/v1.2/lspatch-v1.2-487-release.jar",
                 patcher, "LSPatch", "sha256:" + PATCHER_HASH, 12106851)
-    if ci.apk_package(original) != PACKAGE or ci.apk_package(module) != "io.github.haperwu.modernqq":
+    if ci.apk_package(original) != PACKAGE or any(ci.apk_package(module) != package for module, _, _, package in modules):
         raise DiagnosticError("Input package ID differs from the diagnostic recipe")
 
     patcher_log = directory / "patcher.log"
     with patcher_log.open("w") as log:
-        result = subprocess.run(["java", "-jar", patcher, original, "-m", module, "-l", "0", "-o", directory],
+        result = subprocess.run(["java", "-jar", patcher, original, "-m", ",".join(str(row[0]) for row in modules),
+                                 "-l", "0", "-o", directory],
                                 stdout=log, stderr=subprocess.STDOUT, timeout=120, check=False)
     if result.returncode:
         message = re.search(r"\b(java\.[\w.$]+(?:Error|Exception))\b", patcher_log.read_text(errors="replace"))
@@ -75,7 +81,7 @@ def build(directory):
         raise DiagnosticError("Pinned Android Build Tools 35.0.0 apksigner is unavailable")
     if presets.signing_digest(original, signer) != OFFICIAL_SIGNER:
         raise DiagnosticError("Official package signer differs from the frozen original")
-    if presets.signing_digest(module, signer) != MODULE_SIGNER:
+    if any(presets.signing_digest(module, signer) != certificate for module, _, certificate, _ in modules):
         raise DiagnosticError("Module signer differs from the frozen official release")
     candidate_signer = presets.signing_digest(candidate, signer)
     if candidate_signer != DIAGNOSTIC_SIGNER or ci.apk_package(candidate) != PACKAGE:
@@ -86,10 +92,10 @@ def build(directory):
         config = json.loads(archive.read("assets/lspatch/config.json"))
         if config.get("sigBypassLevel") != 0:
             raise DiagnosticError("Diagnostic package did not disable runtime signature bypass")
-        modules = [name for name in archive.namelist()
-                   if name.startswith("assets/lspatch/modules/") and name.endswith(".apk")]
-        if len(modules) != 1 or hashlib.sha256(archive.read(modules[0])).hexdigest() != MODULE_HASH:
-            raise DiagnosticError("Embedded modules differ from the frozen single-module recipe")
+        embedded = sorted(hashlib.sha256(archive.read(name)).hexdigest() for name in archive.namelist()
+                          if name.startswith("assets/lspatch/modules/") and name.endswith(".apk"))
+        if embedded != sorted(row[1] for row in modules):
+            raise DiagnosticError("Embedded modules differ from the frozen diagnostic recipe")
         loader = hashlib.sha256(archive.read(presets.LOADER_ENTRY)).hexdigest()
     if loader != presets.loader_sha256(patcher):
         raise DiagnosticError("Embedded loader differs from the verified patcher")

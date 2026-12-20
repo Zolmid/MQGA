@@ -1,20 +1,22 @@
-name: Diagnose ModernQQ startup
+name: Diagnose QQ candidate startup
 
 on:
   push:
-    branches: [mqga/diagnose-modern-startup]
+    branches: [mqga/diagnose-classic-startup]
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   startup:
-    name: Verify and compare official QQ and diagnostic ModernQQ startup
+    name: Verify and compare official QQ and diagnostic Classic startup
     runs-on: ubuntu-24.04
     timeout-minutes: 32
     env:
       PYTHONUNBUFFERED: '1'
       QQ_LATEST_ENABLE: 'true'
+      DIAGNOSTIC_CHANNEL: classic
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -42,6 +44,8 @@ jobs:
           log-accepted-android-sdk-licenses: false
 
       - name: Build and verify temporary test package
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/diagnose_modern_startup.py build
 
       - name: Run isolated account-free emulator probes
