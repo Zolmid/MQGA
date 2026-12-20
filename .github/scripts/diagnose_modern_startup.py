@@ -164,7 +164,17 @@ def observe(label, apk):
 
     def start(phase, seconds):
         result = adb("shell", "am", "start", "-W", "-n", launcher[-1], timeout=45)
-        if result.returncode or "Status: ok" not in result.stdout:
+        status = re.search(r"^Status:\s*(ok|timeout)\s*$", result.stdout, re.M | re.I)
+        detected_error = re.search(r"SecurityException|Permission Denial|ActivityNotFoundException|Error type [0-9]+|"
+                                   r"unable to resolve Intent|Activity not started|Error: Activity class",
+                                   result.stdout, re.I)
+        status_label = status.group(1).lower() if status else "unreported"
+        error_label = detected_error.group(0) if detected_error else "none"
+        wait = re.search(r"^WaitTime:\s*(\d+)", result.stdout, re.M)
+        print(f"{label} {phase} LAUNCH_RESULT adb_exit={result.returncode} status={status_label} "
+              f"wait_ms={wait.group(1) if wait else 'unreported'} error={error_label}")
+        if result.returncode or status_label != "ok":
+            print(f"{label} {phase} post_launch_foreground={foreground()}")
             raise DiagnosticError(f"{label} {phase} launcher start failed")
         for _ in range(seconds // 5):
             time.sleep(5)
@@ -184,7 +194,9 @@ def observe(label, apk):
         start("restart", 15)
     finally:
         exits = adb("shell", "dumpsys", "activity", "exit-info", PACKAGE)
-        crashes = set(re.findall(r"reason=\d+\s*\((CRASH|CRASH_NATIVE|ANR)\)", exits.stdout))
+        reasons = set(re.findall(r"reason=\d+\s*\(([A-Z_]+)\)", exits.stdout))
+        print(f"{label} EXIT_REASONS {','.join(sorted(reasons)) or 'none'}")
+        crashes = reasons & {"CRASH", "CRASH_NATIVE", "ANR"}
         crash_buffer = adb("logcat", "-b", "crash", "-d").stdout
         target_lines = bool(re.search(r"(?:Process: |Cmdline: )" + re.escape(PACKAGE) + r"(?:[,:\s]|$)", crash_buffer))
         if crashes or target_lines:
