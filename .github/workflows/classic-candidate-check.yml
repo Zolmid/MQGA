@@ -1,0 +1,21 @@
+name: Classic candidate checks
+
+on:
+  push:
+    branches: [mqga/classic-candidate-bootstrap, mqga/classic-candidate]
+  pull_request:
+    branches: [mqga/classic-candidate]
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    name: Run Classic baseline tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s tests -v

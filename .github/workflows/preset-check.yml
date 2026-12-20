@@ -3,7 +3,7 @@ run-name: "Verify preset and blank QQ on ${{ github.ref_name }}"
 
 on:
   push:
-    branches-ignore: [main]
+    branches: [mqga-preset-implementation, mqga-release-repair]
   workflow_dispatch:
 
 permissions:
@@ -12,6 +12,7 @@ permissions:
 
 jobs:
   verify:
+    if: github.ref_name == 'mqga-preset-implementation' || github.ref_name == 'mqga-release-repair'
     # A local reusable workflow is resolved at this caller's exact commit,
     # so a branch check exercises that branch's build and validation code.
     uses: ./.github/workflows/main.yml

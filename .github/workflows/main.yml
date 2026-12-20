@@ -55,6 +55,7 @@ concurrency:
 jobs:
   build:
     name: Build and verify QQ variants
+    if: github.ref_name == 'main' || github.ref_name == 'mqga-preset-implementation' || github.ref_name == 'mqga-release-repair'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
