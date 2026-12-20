@@ -22,6 +22,8 @@ OFFICIAL_HASH = "d06888125501b022828e30608679e671b1996372f13704f29cb8aa6ffbc4c73
 MODULE_HASH = "9f65f18790f893a333b4c46fbbe173197e332e70657f4d132eea14506a1b4331"
 PATCHER_HASH = "d238fdc414d121b7fa454d8b4ccf420df3a8c97d563761861ff92bd9c5da2165"
 OFFICIAL_SIGNER = "ea6e97ad6c34f7039a9c6daba732c97d0e098e83ede2b4d52c76eb0184ac7a38"
+MODULE_SIGNER = "6eb546daf2edb839e8c9e5b5d539b944278a419598b629faab4904f31ff6c7c3"
+DIAGNOSTIC_SIGNER = "c081890cf2a1adf13e56d7b50a4f3d8edb35b7c46d6ccc732dd997b7e433be1d"
 IMAGES = ("system-images;android-35;google_apis;x86_64", "system-images;android-34;google_apis;x86_64")
 SERIAL = "emulator-5554"
 
@@ -67,8 +69,10 @@ def build(directory):
     signer = presets.find_apksigner()
     if presets.signing_digest(original, signer) != OFFICIAL_SIGNER:
         raise DiagnosticError("Official package signer differs from the frozen original")
+    if presets.signing_digest(module, signer) != MODULE_SIGNER:
+        raise DiagnosticError("Module signer differs from the frozen official release")
     candidate_signer = presets.signing_digest(candidate, signer)
-    if candidate_signer == OFFICIAL_SIGNER or ci.apk_package(candidate) != PACKAGE:
+    if candidate_signer != DIAGNOSTIC_SIGNER or ci.apk_package(candidate) != PACKAGE:
         raise DiagnosticError("Unexpected diagnostic package identity")
     if presets.embedded_original_sha256(candidate, original.stat().st_size) != OFFICIAL_HASH:
         raise DiagnosticError("Embedded original differs from the frozen original")
