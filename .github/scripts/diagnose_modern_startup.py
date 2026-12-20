@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Compare a frozen official QQ APK with one temporary ModernQQ build."""
+
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+from zipfile import ZipFile
+
+import ci_modules as ci
+import ci_presets as presets
+
+
+PACKAGE = "com.tencent.mobileqq"
+OFFICIAL_HASH = "d06888125501b022828e30608679e671b1996372f13704f29cb8aa6ffbc4c733"
+MODULE_HASH = "9f65f18790f893a333b4c46fbbe173197e332e70657f4d132eea14506a1b4331"
+PATCHER_HASH = "d238fdc414d121b7fa454d8b4ccf420df3a8c97d563761861ff92bd9c5da2165"
+OFFICIAL_SIGNER = "ea6e97ad6c34f7039a9c6daba732c97d0e098e83ede2b4d52c76eb0184ac7a38"
+IMAGES = ("system-images;android-35;google_apis;x86_64", "system-images;android-34;google_apis;x86_64")
+SERIAL = "emulator-5554"
+
+
+class DiagnosticError(RuntimeError):
+    pass
+
+
+class EnvironmentUnavailable(DiagnosticError):
+    pass
+
+
+def run(*command, timeout=20, input_text=None):
+    return subprocess.run(command, timeout=timeout, input=input_text, text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
+
+
+def adb(*arguments, timeout=20):
+    return run("adb", "-s", SERIAL, *arguments, timeout=timeout)
+
+
+def build(directory):
+    original = directory / "QQ-9.5.0.apk"
+    module = directory / "ModernQQ.apk"
+    patcher = directory / "LSPatch.jar"
+    host, = ci.resolve_qq()
+    if (host["version"], host["digest"], host["size"]) != ("9.5.0", "sha256:" + OFFICIAL_HASH, 409594976):
+        raise DiagnosticError("Tencent metadata differs from the frozen diagnostic input")
+    ci.download(host["url"], original, "Official QQ", host["digest"], host["size"], validate=ci.validate_apk)
+    ci.download("https://github.com/HaperWu/ModernQQ/releases/download/29-1.0.3/ModernQQ-v1.0.3.apk",
+                module, "ModernQQ", "sha256:" + MODULE_HASH, 4874229, validate=ci.validate_apk)
+    ci.download("https://github.com/JingMatrix/LSPatch/releases/download/v1.2/lspatch-v1.2-487-release.jar",
+                patcher, "LSPatch", "sha256:" + PATCHER_HASH, 12106851)
+    if ci.apk_package(original) != PACKAGE or ci.apk_package(module) != "io.github.haperwu.modernqq":
+        raise DiagnosticError("Input package ID differs from the diagnostic recipe")
+
+    with (directory / "patcher.log").open("w") as log:
+        result = subprocess.run(["java", "-jar", patcher, original, "-m", module, "-l", "0", "-o", directory],
+                                stdout=log, stderr=subprocess.STDOUT, timeout=120, check=False)
+    if result.returncode:
+        raise DiagnosticError(f"Diagnostic packaging failed with exit {result.returncode}")
+    candidate, = directory.glob("*-lspatched.apk")
+    signer = presets.find_apksigner()
+    if presets.signing_digest(original, signer) != OFFICIAL_SIGNER:
+        raise DiagnosticError("Official package signer differs from the frozen original")
+    candidate_signer = presets.signing_digest(candidate, signer)
+    if candidate_signer == OFFICIAL_SIGNER or ci.apk_package(candidate) != PACKAGE:
+        raise DiagnosticError("Unexpected diagnostic package identity")
+    if presets.embedded_original_sha256(candidate, original.stat().st_size) != OFFICIAL_HASH:
+        raise DiagnosticError("Embedded original differs from the frozen original")
+    with ZipFile(candidate) as archive:
+        config = json.loads(archive.read("assets/lspatch/config.json"))
+        if config.get("sigBypassLevel") != 0:
+            raise DiagnosticError("Diagnostic package did not disable runtime signature bypass")
+        modules = [name for name in archive.namelist()
+                   if name.startswith("assets/lspatch/modules/") and name.endswith(".apk")]
+        if len(modules) != 1 or hashlib.sha256(archive.read(modules[0])).hexdigest() != MODULE_HASH:
+            raise DiagnosticError("Embedded modules differ from the frozen single-module recipe")
+        loader = hashlib.sha256(archive.read(presets.LOADER_ENTRY)).hexdigest()
+    if loader != presets.loader_sha256(patcher):
+        raise DiagnosticError("Embedded loader differs from the verified patcher")
+    print(f"DIAGNOSTIC_BUILD_VERIFIED size={candidate.stat().st_size} sha256={ci.sha256(candidate)} "
+          f"certificate_sha256={candidate_signer} loader_sha256={loader} signature_bypass=disabled")
+
+
+@contextmanager
+def emulator(directory, name):
+    with (directory / "emulator.log").open("w") as log:
+        process = subprocess.Popen(["emulator", "-avd", name, "-port", "5554", "-no-window", "-no-audio",
+                                    "-no-snapshot", "-no-boot-anim", "-wipe-data", "-gpu", "swiftshader_indirect",
+                                    "-memory", "3072", "-partition-size", "8192"], stdout=log,
+                                   stderr=subprocess.STDOUT)
+        try:
+            deadline = time.monotonic() + 240
+            while process.poll() is None and time.monotonic() < deadline:
+                ready = adb("shell", "getprop", "sys.boot_completed").stdout.strip() == "1"
+                if ready and adb("shell", "cmd", "package", "path", "android").stdout.startswith("package:"):
+                    print("AVD_READY", *(adb("shell", "getprop", prop).stdout.strip() or "unset" for prop in
+                                        ("ro.build.version.sdk", "ro.product.cpu.abilist", "ro.dalvik.vm.native.bridge")))
+                    yield
+                    return
+                time.sleep(4)
+            raise DiagnosticError(f"AVD did not reach Package Manager readiness, emulator exit={process.poll()}")
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=20)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=10)
+
+
+def foreground():
+    state = adb("shell", "dumpsys", "activity", "activities")
+    return (adb("shell", "pidof", PACKAGE).returncode == 0 and
+            any(PACKAGE + "/" in line and ("mResumedActivity" in line or "topResumedActivity" in line)
+                for line in state.stdout.splitlines()))
+
+
+def check_screen():
+    path = "/data/local/tmp/mqga-diagnostic-window.xml"
+    try:
+        if adb("shell", "uiautomator", "dump", path, timeout=25).returncode != 0:
+            return False
+        tree = ET.fromstring(adb("exec-out", "cat", path).stdout)
+        markers = re.compile(r"登录|用户协议|隐私|手机号|QQ号|sign in|log in|privacy|terms", re.I)
+        return any(node.get("package") == PACKAGE and any(markers.search(node.get(key, ""))
+                   for key in ("text", "content-desc")) for node in tree.iter("node"))
+    except ET.ParseError:
+        return False
+    finally:
+        adb("shell", "rm", "-f", path)
+
+
+def observe(label, apk):
+    installed = adb("install", "--no-streaming", str(apk), timeout=150)
+    if installed.returncode or "Success" not in installed.stdout:
+        token = re.search(r"INSTALL_(?:FAILED|PARSE_FAILED)_[A-Z0-9_]+", installed.stdout)
+        reason = token.group(0) if token else "UNCLASSIFIED_INSTALL_FAILURE"
+        print(f"{label} INSTALL_FAILED {reason}")
+        if label == "official" and reason == "INSTALL_FAILED_NO_MATCHING_ABIS":
+            raise EnvironmentUnavailable(reason)
+        raise DiagnosticError(f"{label} could not be installed")
+    print(f"{label} INSTALL_OK")
+    launcher = adb("shell", "cmd", "package", "resolve-activity", "--brief", "-a", "android.intent.action.MAIN",
+                   "-c", "android.intent.category.LAUNCHER", PACKAGE).stdout.strip().splitlines()
+    if not launcher or not launcher[-1].startswith(PACKAGE + "/"):
+        raise DiagnosticError(f"{label} launcher resolution failed")
+
+    def start(phase, seconds):
+        result = adb("shell", "am", "start", "-W", "-n", launcher[-1], timeout=45)
+        if result.returncode or "Status: ok" not in result.stdout:
+            raise DiagnosticError(f"{label} {phase} launcher start failed")
+        for _ in range(seconds // 5):
+            time.sleep(5)
+            if not foreground():
+                raise DiagnosticError(f"{label} {phase} lost the foreground or process")
+        if not check_screen():
+            raise DiagnosticError(f"{label} {phase} consent or login UI not confirmed")
+        print(f"{label} {phase} STARTUP_UI_VERIFIED {seconds}s")
+
+    try:
+        start("cold", 30)
+        if adb("shell", "input", "keyevent", "KEYCODE_HOME").returncode:
+            raise DiagnosticError(f"{label} could not switch to the background")
+        start("resume", 10)
+        if adb("shell", "am", "force-stop", PACKAGE).returncode:
+            raise DiagnosticError(f"{label} could not stop before second launch")
+        start("restart", 15)
+    finally:
+        exits = adb("shell", "dumpsys", "activity", "exit-info", PACKAGE)
+        crashes = set(re.findall(r"reason=\d+\s*\((CRASH|CRASH_NATIVE|ANR)\)", exits.stdout))
+        crash_buffer = adb("logcat", "-b", "crash", "-d").stdout
+        target_lines = bool(re.search(r"(?:Process: |Cmdline: )" + re.escape(PACKAGE) + r"(?:[,:\s]|$)", crash_buffer))
+        if crashes or target_lines:
+            print(f"{label} CRASH_EVIDENCE exit_reasons={','.join(sorted(crashes)) or 'none'} "
+                  f"target_in_crash_buffer={target_lines} "
+                  f"native_link_error={target_lines and 'UnsatisfiedLinkError' in crash_buffer}")
+            raise DiagnosticError(f"{label} startup generated a crash or ANR")
+
+
+def smoke(directory):
+    build_meta = f"image_runner={os.environ.get('ImageVersion', 'unknown')} commit={os.environ.get('GITHUB_SHA', 'local')}"
+    print(build_meta)
+    if not os.access("/dev/kvm", os.R_OK | os.W_OK) or run("emulator", "-accel-check").returncode:
+        raise EnvironmentUnavailable("KVM access or emulator acceleration unavailable")
+    original = directory / "QQ-9.5.0.apk"
+    candidate, = directory.glob("*-lspatched.apk")
+    os.environ["ANDROID_AVD_HOME"] = str(directory / "avd")
+    Path(os.environ["ANDROID_AVD_HOME"]).mkdir(exist_ok=True)
+    for index, image in enumerate(IMAGES):
+        sdk = Path(os.environ["ANDROID_HOME"])
+        properties = sdk.joinpath(*image.split(";")) / "source.properties"
+        if run("sdkmanager", "--install", image, timeout=420).returncode or not properties.is_file():
+            raise DiagnosticError(f"Failed to install or identify emulator image {image}")
+        revision = next((line for line in properties.read_text().splitlines() if line.startswith("Pkg.Revision")), None)
+        print(f"AVD_IMAGE {image} {revision or 'revision not recorded'}")
+        name = f"mqga-diagnostic-{index}"
+        if run("avdmanager", "create", "avd", "--name", name, "--package", image, "--force",
+               input_text="no\n", timeout=60).returncode:
+            raise DiagnosticError(f"AVD creation failed for {image}")
+        try:
+            with emulator(directory, name):
+                observe("official", original)
+        except EnvironmentUnavailable:
+            if index + 1 < len(IMAGES):
+                continue
+            raise
+        with emulator(directory, name):
+            observe("diagnostic", candidate)
+        print("DIAGNOSTIC_STARTUP_VERIFIED account=unused signature_bypass=disabled")
+        return
+
+
+if __name__ == "__main__":
+    destination = Path(os.environ["RUNNER_TEMP"]) / "mqga-modern-diagnostic"
+    destination.mkdir(exist_ok=True)
+    try:
+        {"build": build, "smoke": smoke}[sys.argv[1]](destination)
+    except EnvironmentUnavailable as error:
+        raise SystemExit(f"ENV_UNAVAILABLE {error}") from None
+    except (DiagnosticError, ci.BuildError, presets.PresetError, subprocess.TimeoutExpired) as error:
+        raise SystemExit(f"DIAGNOSTIC_FAILED {error}") from None

@@ -1,0 +1,38 @@
+name: Diagnose ModernQQ startup
+
+on:
+  push:
+    branches: [mqga/diagnose-modern-startup]
+
+permissions:
+  contents: read
+
+jobs:
+  startup:
+    name: Verify and compare official QQ and diagnostic ModernQQ startup
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    env:
+      PYTHONUNBUFFERED: '1'
+      QQ_LATEST_ENABLE: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Run regression tests
+        run: python3 -m unittest discover -s tests -q
+
+      - name: Prepare Android tools
+        run: timeout 420 sdkmanager --install platform-tools emulator 'build-tools;35.0.0'
+
+      - name: Build and verify temporary test package
+        run: python3 .github/scripts/diagnose_modern_startup.py build
+
+      - name: Run isolated account-free emulator probes
+        run: |
+          if test -c /dev/kvm; then
+            sudo chgrp "$(id -gn)" /dev/kvm
+            sudo chmod g+rw /dev/kvm
+          fi
+          python3 .github/scripts/diagnose_modern_startup.py smoke
