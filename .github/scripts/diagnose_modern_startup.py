@@ -213,6 +213,11 @@ def observe(label, apk):
         exits = adb("shell", "dumpsys", "activity", "exit-info", PACKAGE)
         reasons = set(re.findall(r"reason=\d+\s*\(([A-Z_]+)\)", exits.stdout))
         print(f"{label} EXIT_REASONS {','.join(sorted(reasons)) or 'none'}")
+        target = re.escape(PACKAGE) + r"(?::[A-Za-z0-9_.$-]+)?"
+        signals = re.findall(r"process=(" + target + r")\b[^\n]*reason=\d+\s*\(SIGNALED\)[^\n]*\bstatus=(\d+)",
+                             exits.stdout)
+        for process, signal in sorted(set(signals)):
+            print(f"{label} SIGNALED process={process} status={signal}")
         crashes = reasons & {"CRASH", "CRASH_NATIVE", "ANR"}
         crash_buffer = adb("logcat", "-b", "crash", "-d").stdout
         target_lines = bool(re.search(r"(?:Process: |Cmdline: )" + re.escape(PACKAGE) + r"(?:[,:\s]|$)", crash_buffer))
@@ -222,7 +227,6 @@ def observe(label, apk):
                   f"native_link_error={target_lines and 'UnsatisfiedLinkError' in crash_buffer}")
             if "ANR" in crashes:
                 last = adb("shell", "dumpsys", "activity", "lastanr").stdout
-                target = re.escape(PACKAGE) + r"(?::[A-Za-z0-9_.$-]+)?"
                 processes = sorted(set(re.findall(r"process=(" + target + r")\b[^\n]*reason=\d+\s*\(ANR\)",
                                                    exits.stdout)))
                 reason = re.search(r"Reason:\s*([^\n]+)", last, re.I)

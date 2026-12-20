@@ -2,7 +2,7 @@ name: Isolate Classic startup performance
 
 on:
   push:
-    branches: [mqga/diagnose-classic-modules]
+    branches: [mqga/diagnose-classic-pair]
 
 permissions:
   contents: read
@@ -17,10 +17,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - group: QAuxiliary and QWish
-            modules: QAuxiliary,QWish
-          - group: QFun, XAutoDaily, TSBattery and ImPad
-            modules: QFun,XAutoDaily,TSBattery,ImPad
+          - group: QAuxiliary
+            modules: QAuxiliary
+          - group: QWish
+            modules: QWish
     env:
       PYTHONUNBUFFERED: '1'
       QQ_LATEST_ENABLE: 'true'
