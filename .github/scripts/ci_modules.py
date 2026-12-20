@@ -84,7 +84,7 @@ def redact(text):
         value = os.environ.get(key)
         if value:
             text = text.replace(value, "[REDACTED]")
-    return text
+    return re.sub(r"(https?://[^\s\"'<>?#]+)[?#][^\s\"'<>]*", r"\1?[REDACTED]", text)
 
 
 def gh_error(stderr, label):

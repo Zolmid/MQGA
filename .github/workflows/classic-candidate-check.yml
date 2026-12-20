@@ -19,3 +19,36 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -m unittest discover -s tests -v
+
+  official-download:
+    name: Verify locked official QQ download
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      QQ_LATEST_ENABLE: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: |
+          python3 - <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, '.github/scripts')
+          import ci_modules as ci
+
+          host, = ci.resolve_qq()
+          expected = 'd06888125501b022828e30608679e671b1996372f13704f29cb8aa6ffbc4c733'
+          if (host['version'], host['size'], host['digest']) != ('9.5.0', 409594976, 'sha256:' + expected):
+              raise SystemExit('Official source differs from the locked Build #14 host')
+          path = Path(os.environ['RUNNER_TEMP']) / 'QQ-9.5.0-official.apk'
+          try:
+              ci.download(host['url'], path, 'QQ official 9.5.0', host['digest'], host['size'],
+                          validate=ci.validate_apk)
+          except ci.BuildError as error:
+              raise SystemExit(str(error)) from None
+          finally:
+              path.unlink(missing_ok=True)
+          PY
