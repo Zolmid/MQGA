@@ -105,10 +105,12 @@ def build(directory):
 
 @contextmanager
 def emulator(binary, directory, name):
+    memory = os.environ.get("MQGA_AVD_MEMORY_MIB", "3072")
+    cores = os.environ.get("MQGA_AVD_CORES", "2")
     with (directory / "emulator.log").open("w") as log:
         process = subprocess.Popen([binary, "-avd", name, "-port", "5554", "-no-window", "-no-audio",
                                     "-no-snapshot", "-no-boot-anim", "-wipe-data", "-gpu", "swiftshader_indirect",
-                                    "-memory", "3072", "-partition-size", "8192"], stdout=log,
+                                    "-memory", memory, "-cores", cores, "-partition-size", "8192"], stdout=log,
                                    stderr=subprocess.STDOUT)
         try:
             deadline = time.monotonic() + 240
@@ -241,6 +243,12 @@ def observe(label, apk):
 def smoke(directory):
     build_meta = f"image_runner={os.environ.get('ImageVersion', 'unknown')} commit={os.environ.get('GITHUB_SHA', 'local')}"
     print(build_meta)
+    requested_cores = int(os.environ.get("MQGA_AVD_CORES", "2"))
+    host_cores = len(os.sched_getaffinity(0))
+    if requested_cores > host_cores:
+        raise DiagnosticError(f"Runner exposes {host_cores} CPUs, expected at least {requested_cores}")
+    print(f"AVD_RESOURCES host_cores={host_cores} guest_cores={requested_cores} "
+          f"guest_memory_mib={os.environ.get('MQGA_AVD_MEMORY_MIB', '3072')}")
     sdk = Path(os.environ["ANDROID_HOME"])
     binary = sdk / "emulator" / "emulator"
     if not os.access(binary, os.X_OK):
