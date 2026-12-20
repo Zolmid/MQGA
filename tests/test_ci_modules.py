@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -43,6 +44,89 @@ def artifact(artifact_id, run_id, name=None, **changes):
     }
     value.update(changes)
     return value
+
+
+class DownloadTests(unittest.TestCase):
+    def test_github_redirect_failure_hides_signed_query(self):
+        signed = 'Get "https://example.test/archive.zip?sig=private&expiry=123": Forbidden'
+        self.assertEqual(ci.redact(signed), 'Get "https://example.test/archive.zip?[REDACTED]": Forbidden')
+
+    def test_official_host_resolution_locks_size_and_digest(self):
+        metadata = {"version_name": "9.5.0", "url": "http://example.test/qq.apk",
+                    "size_byte": "123", "sha256": "A" * 64}
+        with mock.patch.dict(ci.os.environ, {"QQ_LATEST_ENABLE": "true"}, clear=True):
+            for digest in ("A" * 64, ""):
+                metadata["sha256"] = digest
+                response = {"app_detail_records": {"com.tencent.mobileqq": {"apk_all_data": metadata}}}
+                with mock.patch.object(ci, "urlopen", return_value=io.StringIO(json.dumps(response))):
+                    if not digest:
+                        with self.assertRaisesRegex(ci.BuildError, "official version lookup failed"):
+                            ci.resolve_qq()
+                    else:
+                        host, = ci.resolve_qq()
+                        self.assertEqual((host["size"], host["digest"]), (123, "sha256:" + "a" * 64))
+
+    def test_transient_failure_retries_locked_url_in_fresh_temporary_files(self):
+        url = "https://example.test/qq.apk?token=private"
+        payload = apk()
+        attempts = []
+
+        def transfer(command, **kwargs):
+            output = Path(command[command.index("--output") + 1])
+            self.assertEqual(command[-1], url)
+            self.assertEqual(destination.read_bytes(), b"previous package")
+            if not attempts:
+                attempts.append(output)
+                output.write_bytes(payload[:5])
+                return subprocess.CompletedProcess(command, 28, "200\n")
+            self.assertFalse(attempts[-1].exists())
+            attempts.append(output)
+            if len(attempts) == 2:
+                return subprocess.CompletedProcess(command, 22, "429\n12")
+            output.write_bytes(payload)
+            return subprocess.CompletedProcess(command, 0, "200\n")
+
+        with tempfile.TemporaryDirectory() as directory:
+            destination = Path(directory) / "qq.apk"
+            destination.write_bytes(b"previous package")
+            with mock.patch.object(ci.subprocess, "run", side_effect=transfer), \
+                    mock.patch.object(ci.time, "sleep") as sleep, \
+                    mock.patch("builtins.print") as logs:
+                ci.download(url, destination, "QQ", "sha256:" + hashlib.sha256(payload).hexdigest(),
+                            len(payload), validate=ci.validate_apk)
+            self.assertEqual(sleep.call_count, 2)
+            self.assertEqual(sleep.call_args.args, (12,))
+            self.assertNotIn("token=private", str(logs.call_args_list))
+            self.assertEqual(len(set(attempts)), 3)
+            self.assertEqual(destination.read_bytes(), payload)
+            self.assertEqual(list(Path(directory).iterdir()), [destination])
+
+    def test_nontransient_errors_leave_previous_file_and_are_not_retried(self):
+        url = "https://example.test/qq.apk?token=private"
+        for exit_code, status, digest, size, message in (
+            (22, 403, None, None, "HTTP 403"),
+            (60, 0, None, None, "curl exit 60"),
+            (0, 200, None, 100, "size differs"),
+            (0, 200, "sha256:" + "0" * 64, None, "digest mismatch"),
+            (0, 200, None, None, "corrupt or unreadable APK"),
+        ):
+            with self.subTest(message=message), tempfile.TemporaryDirectory() as directory:
+                destination = Path(directory) / "qq.apk"
+                destination.write_bytes(b"previous package")
+
+                def transfer(command, **kwargs):
+                    Path(command[command.index("--output") + 1]).write_bytes(b"invalid bytes")
+                    return subprocess.CompletedProcess(command, exit_code, f"{status:03}\n")
+
+                with mock.patch.object(ci.subprocess, "run", side_effect=transfer) as curl, \
+                        mock.patch.object(ci.time, "sleep") as sleep, \
+                        self.assertRaisesRegex(ci.BuildError, message) as error:
+                    ci.download(url, destination, "QQ", digest, size, validate=ci.validate_apk)
+                curl.assert_called_once()
+                sleep.assert_not_called()
+                self.assertNotIn("token=private", str(error.exception))
+                self.assertEqual(destination.read_bytes(), b"previous package")
+                self.assertEqual(list(Path(directory).iterdir()), [destination])
 
 
 class ModuleInputsTests(unittest.TestCase):

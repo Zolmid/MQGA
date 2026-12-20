@@ -19,3 +19,54 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -m unittest discover -s tests -v
+
+  build-and-smoke:
+    name: Verify Classic download, build and startup
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    permissions:
+      actions: read
+      contents: read
+    env:
+      QQ_LATEST_ENABLE: 'true'
+      DIAGNOSTIC_CHANNEL: classic
+      PYTHONUNBUFFERED: '1'
+      MQGA_AVD_CORES: '4'
+      MQGA_AVD_MEMORY_MIB: '4096'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Check out the temporary Build 14 comparison tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: 9f147014d2ec76a2488466832f3cc9b40ea037b3
+          path: diagnostic-tools
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+        with:
+          packages: 'platform-tools emulator build-tools;35.0.0'
+          log-accepted-android-sdk-licenses: false
+      - name: Run the frozen comparison using the PR build scripts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          echo "head=$PR_HEAD base=$PR_BASE tested_merge=$(git rev-parse HEAD)"
+          harness="$RUNNER_TEMP/mqga-comparison-tools"
+          mkdir -p "$harness"
+          cp diagnostic-tools/.github/scripts/{diagnose_modern_startup,classic_diagnostic_inputs}.py "$harness/"
+          export PYTHONPATH="$GITHUB_WORKSPACE/.github/scripts"
+          python3 "$harness/diagnose_modern_startup.py" build
+          unset GH_TOKEN
+          if test -c /dev/kvm; then
+            sudo chgrp "$(id -gn)" /dev/kvm
+            sudo chmod g+rw /dev/kvm
+          fi
+          python3 "$harness/diagnose_modern_startup.py" smoke
