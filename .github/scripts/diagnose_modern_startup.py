@@ -70,7 +70,9 @@ def build(directory):
             print(f"Patcher exception: {message.group(1)}")
         raise DiagnosticError(f"Diagnostic packaging failed with exit {result.returncode}")
     candidate, = directory.glob("*-lspatched.apk")
-    signer = presets.find_apksigner()
+    signer = Path(os.environ["ANDROID_HOME"]) / "build-tools" / "35.0.0" / "apksigner"
+    if not signer.is_file():
+        raise DiagnosticError("Pinned Android Build Tools 35.0.0 apksigner is unavailable")
     if presets.signing_digest(original, signer) != OFFICIAL_SIGNER:
         raise DiagnosticError("Official package signer differs from the frozen original")
     if presets.signing_digest(module, signer) != MODULE_SIGNER:
