@@ -13,12 +13,15 @@ import io
 import json
 import os
 from pathlib import Path, PurePosixPath
+import random
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlparse
 from urllib.request import Request, urlopen
@@ -81,7 +84,7 @@ def redact(text):
         value = os.environ.get(key)
         if value:
             text = text.replace(value, "[REDACTED]")
-    return text
+    return re.sub(r"(https?://[^\s\"'<>?#]+)[?#][^\s\"'<>]*", r"\1?[REDACTED]", text)
 
 
 def gh_error(stderr, label):
@@ -309,10 +312,14 @@ def resolve_qq():
             with urlopen(request, timeout=60) as response:
                 data = json.load(response)["app_detail_records"]["com.tencent.mobileqq"]["apk_all_data"]
             version, url = checked_version(data["version_name"]), checked_url(data["url"])
+            size, digest = int(data["size_byte"]), data["sha256"]
+            if size <= 0 or not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+                raise ValueError("Invalid official APK size or SHA-256")
         except (KeyError, TypeError, ValueError, HTTPError, URLError) as exc:
             raise BuildError(f"QQ official version lookup failed ({type(exc).__name__})") from exc
         selections.append({"kind": "latest", "version": version, "url": url,
-                           "path": f"inputs/QQ-{version}-latest.apk"})
+                           "path": f"inputs/QQ-{version}-latest.apk",
+                           "size": size, "digest": f"sha256:{digest.lower()}"})
     if not selections:
         raise BuildError("Enable at least one QQ input (custom/latest), or supply both QQ input overrides")
     return selections
@@ -406,26 +413,83 @@ def verify_digest(path, digest, label):
         return
     match = re.fullmatch(r"sha256:([0-9a-fA-F]{64})", digest)
     if not match or sha256(path) != match.group(1).lower():
-        raise BuildError(f"{label}: GitHub SHA-256 digest mismatch or unsupported digest")
+        raise BuildError(f"{label}: upstream SHA-256 digest mismatch or unsupported digest")
 
 
-def download(url, destination, label, digest=None, size=None):
+def retry_after_seconds(value):
+    if value.isascii() and value.isdecimal():
+        seconds = value.lstrip("0") or "0"
+        return int(seconds) if len(seconds) < 4 else float("inf")
+    try:
+        when = parsedate_to_datetime(value)
+        return max(0, (when - datetime.now(timezone.utc)).total_seconds())
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def download(url, destination, label, digest=None, size=None, *, validate=None):
+    url = checked_url(url)
+    source = urlparse(url)
+    host = source.hostname
+    redirect_protocols = "=https" if source.scheme == "https" else "=http,https"
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary = destination.with_name(destination.name + ".part")
-    request = Request(checked_url(url), headers={"User-Agent": "MQGA/CI"})
-    try:
-        with urlopen(request, timeout=120) as response, temporary.open("wb") as target:
-            shutil.copyfileobj(response, target, 1024 * 1024)
-        if temporary.stat().st_size <= 0 or (size is not None and temporary.stat().st_size != size):
-            raise BuildError(f"{label}: empty download or size differs from locked GitHub metadata")
-        if digest is not None or size is not None:
-            verify_digest(temporary, digest, label)
-        temporary.replace(destination)
-    except (HTTPError, URLError, OSError) as exc:
-        raise BuildError(f"{label}: download failed ({type(exc).__name__}); no fallback") from exc
-    finally:
-        temporary.unlink(missing_ok=True)
+    deadline = time.monotonic() + 480
+    for attempt in range(1, 4):
+        start = time.monotonic()
+        budget = deadline - start
+        if budget <= 0:
+            break
+        try:
+            with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=destination.name + ".",
+                                             suffix=".part", delete=False) as target:
+                temporary = Path(target.name)
+        except OSError as exc:
+            raise BuildError(f"{label}: cannot create a temporary download ({type(exc).__name__})") from None
+        try:
+            retry_after = ""
+            try:
+                result = subprocess.run(
+                    ["curl", "--disable", "--globoff", "--silent", "--fail", "--location", "--max-redirs", "5",
+                     "--proto", "=http,https", "--proto-redir", redirect_protocols,
+                     "--connect-timeout", "20", "--max-time", f"{min(180, budget):.3f}",
+                     "--user-agent", "MQGA/CI", "--output", str(temporary),
+                     "--write-out", "%{http_code}\n%header{retry-after}", "--url", url],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    text=True, encoding="utf-8", errors="replace", timeout=budget, check=False,
+                )
+                status, _, retry_after = result.stdout.partition("\n")
+                status = int(status) if re.fullmatch(r"[0-9]{3}", status) else 0
+                exit_code = result.returncode
+            except subprocess.TimeoutExpired:
+                status, exit_code = 0, 28
+            except OSError as exc:
+                raise BuildError(f"{label}: cannot run curl ({type(exc).__name__})") from None
+            received = temporary.stat().st_size
+            print(f"{label}: {host}, attempt {attempt}/3, {time.monotonic() - start:.1f}s, "
+                  f"{received} bytes, HTTP {status or 'unavailable'}, curl exit {exit_code}", flush=True)
+            if exit_code == 0 and status == 200:
+                if received <= 0 or (size is not None and received != size):
+                    raise BuildError(f"{label}: empty download or size differs from locked metadata")
+                if digest is not None or size is not None:
+                    verify_digest(temporary, digest, label)
+                if validate is not None:
+                    validate(temporary, label)
+                temporary.replace(destination)
+                return
+            transient_http = status in {408, 429, 500, 502, 503, 504}
+            interrupted = (status == 0 or 200 <= status < 400) and exit_code in {5, 6, 7, 16, 18, 28, 52, 55, 56, 92}
+            if not (transient_http or interrupted):
+                raise BuildError(f"{label}: download failed (HTTP {status or 'unavailable'}, "
+                                 f"curl exit {exit_code}); no fallback")
+        finally:
+            temporary.unlink(missing_ok=True)
+        delay = max(2 ** attempt + random.uniform(0, 1), retry_after_seconds(retry_after.strip()))
+        if attempt == 3 or time.monotonic() + delay >= deadline:
+            break
+        print(f"{label}: retrying the locked source in {delay:.1f}s", flush=True)
+        time.sleep(delay)
+    raise BuildError(f"{label}: transient download failure exhausted the retry budget; no fallback")
 
 
 def validate_apk(path_or_bytes, label="APK"):
@@ -524,8 +588,8 @@ def fetch(args):
     write_json(args.sources, sources)
     write_json(args.versions, version_identity(sources, builder_file_hashes()))
     for qq in sources["qq"]:
-        download(qq["url"], qq["path"], f"QQ {qq['version']} ({qq['kind']})")
-        validate_apk(qq["path"], "QQ")
+        download(qq["url"], qq["path"], f"QQ {qq['version']} ({qq['kind']})",
+                 qq.get("digest"), qq.get("size"), validate=validate_apk)
     patcher = sources["lspatch"]
     download(patcher["url"], "LSPatch.jar", "LSPatch", patcher.get("digest"), patcher["asset_size"])
     try:
